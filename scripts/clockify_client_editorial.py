@@ -40,6 +40,8 @@ def _context_words(value: str) -> set[str]:
             if word not in _CONTEXT_WORDS}
 
 
+_ISSUE_LINK = re.compile(r"(?:mention://issue/|https?://[^\s\])]+/(?:issues?|tasks?)/)", re.I)
+_UNTRUSTED_COMMAND = re.compile(r"\b(?:rg|grep|curl|tool_name|memory\.md|tools\.|bash)\b", re.I)
 _ISSUE_MENTION = re.compile(r"\[(SER-[1-9]\d*)\]\(mention://issue/([a-f0-9-]+)\)", re.I)
 _CODE = re.compile(
     r"\b(?:implement(?:ed|ing|ation)?|prototyp(?:e|ed|ing)|code review|branch diff|"
@@ -167,6 +169,30 @@ class IssueEvidence:
             return IssueLink(issue, tuple(sorted(fallbacks[issue])))
         return IssueLink(None)
 
+    def _cited_issue_reports(self, cited: Iterable[str], work_words: set[str]) -> IssueLink:
+        reports: dict[str, set[str]] = {}
+        for identity in cited:
+            attrs = _attrs(self.events[identity])
+            if attrs.get("role") != "assistant" or attrs.get("kind", "message") != "message":
+                continue
+            for line in str(attrs.get("content") or "").splitlines():
+                if line.lstrip().startswith(("{", "$")) or _UNTRUSTED_COMMAND.search(line):
+                    continue
+                keys = {match.group().upper() for match in _KEY.finditer(line)}
+                if len(keys) != 1:
+                    continue
+                key = next(iter(keys))
+                # The cited outcome must match either the authoritative issue
+                # title or the source's explicit link on the very same line.
+                title_match = len(work_words & _context_words(self.titles.get(key, ""))) >= 2
+                linked_context = _ISSUE_LINK.search(line) and len(work_words & _context_words(line)) >= 2
+                if title_match or linked_context:
+                    reports.setdefault(key, set()).add(identity)
+        if len(reports) == 1:
+            issue, identities = next(iter(reports.items()))
+            return IssueLink(issue, tuple(sorted(identities)))
+        return IssueLink(None)
+
     def _supports_session_link(self, identity: str, work_words: set[str]) -> bool:
         event = self.events[identity]
         attrs = _attrs(event)
@@ -189,9 +215,12 @@ class IssueEvidence:
         explicit = self._pick(cited)
         if explicit.issue or any(self.references[identity][0] for identity in cited):
             return explicit
+        work_words = _context_words(work_text)
+        reported = self._cited_issue_reports(cited, work_words)
+        if reported.issue:
+            return reported
         contexts = {context for identity in cited if (context := _context(self.events[identity]))}
         if len(contexts) == 1:
-            work_words = _context_words(work_text)
             same_session = self._pick(identity for identity in self.sessions[next(iter(contexts))]
                                       if self._supports_session_link(identity, work_words))
             if same_session.issue:

@@ -266,6 +266,16 @@ _INVOICE_COMMON_WORDS = frozenset({
     "progress", "reporting", "tracking", "monitoring", "availability", "translation", "reliability",
     "improvements", "testing", "workflows", "design", "updating", "restored", "analyzed", "consulted",
     "resolved", "identified", "evaluated", "compared", "deployed", "completed", "corrected", "investigated",
+    "accessibility", "analytics", "billing", "booking", "business", "checkout", "classroom", "cleanup",
+    "configuration", "copy", "daily", "dashboard", "data", "document", "documents", "feedback",
+    "forms", "funding", "grants", "hosting", "identity", "infrastructure", "inventory", "invoice",
+    "knowledge", "language", "migration", "navigation", "organisation", "organization", "order",
+    "password", "payments", "performance", "policies", "portfolio", "process", "projects", "release",
+    "reliability", "resources", "response", "retirement", "rollout", "sales", "search", "security",
+    "server", "settings", "software", "staging", "storage", "study", "subscription", "templates",
+    "training", "verification", "video", "visibility", "visitor", "web", "weekly", "workspace",
+    "assessed", "audited", "diagnosed", "drafted", "revised", "removed", "replaced", "reserved",
+    "repaired", "refined", "reconciled", "recorded", "retired", "restored", "reworked", "tracked",
 })
 
 
@@ -273,6 +283,9 @@ INVOICE_PUBLIC_TERMS = (
     "Speaker Habit", "ELSA", "AI", "AI Lab", "TST Prep", "TOEFL", "WordPress", "WooCommerce",
     "Clockify", "Multica", "Reset Feminin", "Google Sheets", "Google", "Shopify", "Calendly", "Fathom",
     "Cloudflare", "OpenAI", "ChatGPT", "Slack", "PayPal", "Stripe", "SEO", "CRM", "PDF", "LMS",
+    "FunnelKit", "Netcup", "Codex", "Claude", "GitHub", "n8n", "OpenRig", "Omarchy", "Notion",
+    "API", "QA", "UI", "UX", "DNS", "B2B", "VAT", "Word", "Google Drive", "Google Calendar",
+    "Black Friday", "Cyber Monday", "Bucharest", "Serenichron",
 )
 
 

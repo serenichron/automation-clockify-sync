@@ -74,6 +74,13 @@ class EvidenceLinkTests(unittest.TestCase):
         self.assertIsNone(index.resolve(["cleanup"], "removed inactive WordPress plugins").issue)
         self.assertEqual(index.resolve(["cleanup"], "reviewed the FunnelKit side cart").issue, "SER-2307")
 
+    def test_cited_report_needs_an_explicit_link_and_matching_work(self):
+        events = [self.event("report", role="assistant",
+            text="Updated speech feedback timing in [SER-42](mention://issue/11111111-2222-3333-4444-555555555555).")]
+        index = editorial.IssueEvidence(events)
+        self.assertEqual(index.resolve(["report"], "updated speech feedback timing").issue, "SER-42")
+        self.assertIsNone(index.resolve(["report"], "updated onboarding page design").issue)
+
     def test_two_sessions_link_only_via_shared_reviewed_commit(self):
         events = [
             self.event("review", text="Code review of branch feat/ser-77-speech (commit a1b2c3d)."),
