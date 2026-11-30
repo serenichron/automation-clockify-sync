@@ -964,15 +964,16 @@ def audit(
             })
         description = row.get("description")
         try:
-            caveman_renderer.validate_description(
-                description,
-                max_words=24,
-                allow_compact_technical_slashes=True,
-                allow_compact_technical_underscores=True,
-            )
-            words = len(description.split())
-            if words > 24:
-                raise caveman_renderer.CavemanValidationError("description exceeds accepted 24-word maximum")
+            if "invoice_issue" in row:
+                caveman_renderer.validate_invoice_description(description, issue=row["invoice_issue"])
+            else:
+                caveman_renderer.validate_description(
+                    description, max_words=24,
+                    allow_compact_technical_slashes=True,
+                    allow_compact_technical_underscores=True,
+                )
+                if len(description.split()) > 24:
+                    raise caveman_renderer.CavemanValidationError("description exceeds accepted 24-word maximum")
         except (AttributeError, caveman_renderer.CavemanValidationError) as exc:
             semantic_repairs.append({
                 "review_id": review_id,

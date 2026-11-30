@@ -108,6 +108,7 @@ def _activity(members: list[dict[str, Any]], *, allow_review_overlaps: bool = Fa
         **({"review_notice": notice} if notice else {}),
     }).encode()).hexdigest()[:24]
     first = sources[0]
+    invoice = first.get("invoice_editorial")
     seconds = sum(source["duration_seconds"] for source in sources)
     confidence = {str(source.get("confidence") or "") for source in sources}
     return {
@@ -130,6 +131,9 @@ def _activity(members: list[dict[str, Any]], *, allow_review_overlaps: bool = Fa
         "confidence": next(iter(confidence)) if len(confidence) == 1 else "",
         "description": "; ".join(dict.fromkeys(item["description"] for item in members)),
         "disposition": "pending",
+        **({"invoice_issue": invoice["issue"], "invoice_details": [
+            source["invoice_editorial"]["technical_detail"] for source in sources
+        ]} if invoice else {}),
         **({"review_notice": notice} if notice else {}),
     }
 
@@ -156,6 +160,9 @@ def group_summary_descriptions(activities: Sequence[Mapping[str, Any]],
         if (not _text(description) or description != description.strip() or not description.isprintable()
                 or description.count(" — ") > 1):
             raise ValueError("review group summary is empty, multiline or concatenated wording")
+        if issue := groups[identity].get("invoice_issue"):
+            from scripts.caveman_renderer import validate_invoice_description
+            validate_invoice_description(description, issue=issue)
         descriptions[identity] = description
     return descriptions
 
@@ -174,6 +181,9 @@ def deterministic_merge(activity: Mapping[str, Any],
 def deterministic_merge_eligible(activity: Mapping[str, Any], proposals: Sequence[Mapping[str, Any]],
                                  work_contexts: Mapping[str, str]) -> bool:
     """Only completed, unqualified peers may hide behind a representative."""
+    if activity.get("invoice_issue"):
+        from scripts.clockify_client_editorial import combine_invoice_wording
+        return combine_invoice_wording(activity) is not None
     from scripts.caveman_renderer import has_accomplishment_status
     representative = deterministic_merge(activity, proposals, reason="summary_rejected")["representative_review_id"]
     originals = {stable_review_id(source): source for source in proposals}
@@ -202,6 +212,10 @@ def deterministic_merge_descriptions(activities: Sequence[Mapping[str, Any]],
                 or merge != deterministic_merge(activity, proposals, reason="summary_rejected")
                 or not deterministic_merge_eligible(activity, proposals, work_contexts)):
             raise ValueError("deterministic merge membership or representative differs")
+        if activity.get("invoice_issue"):
+            from scripts.clockify_client_editorial import combine_invoice_wording
+            descriptions[merge["review_id"]] = combine_invoice_wording(activity)
+            continue
         wording = {item["review_id"]: item["description"] for item in activity["prepared_descriptions"]}
         description = wording[merge["representative_review_id"]]
         if any(value != description for value in wording.values()):
@@ -333,10 +347,26 @@ def package_review_batches(
             reasons.append("missing_editorial_description")
         if not _text(context):
             reasons.append("missing_work_context")
-        session_key = accomplishment_session_key(source, evidence_events) if accomplishment_batches else None
+        invoice = source.get("invoice_editorial") if accomplishment_batches else None
+        if invoice:
+            from scripts import caveman_renderer, clockify_client_editorial
+            try:
+                clockify_client_editorial.validate_row(source)
+                caveman_renderer.validate_invoice_description(description, issue=invoice["issue"])
+            except (ValueError, AttributeError):
+                reasons.append("invalid_invoice_description")
+            issue = invoice.get("issue")
+            session_key = ("issue", issue) if issue else None
+            if not issue:
+                reasons.append("missing_multica_issue")
+            if any(w.get("type") in {"invoice_wording_unresolved", "invoice_route_unresolved"}
+                   for w in warnings if isinstance(w, Mapping)):
+                reasons.append("unresolved_invoice_review")
+        else:
+            session_key = accomplishment_session_key(source, evidence_events) if accomplishment_batches else None
         if accomplishment_batches and session_key is None:
             reasons.append("missing_accomplishment_workstream")
-        if accomplishment_batches and context not in {
+        if accomplishment_batches and not invoice and context not in {
                 f"workstream:{source.get('workstream_id')}", f"advanced-workstream:{source.get('workstream_id')}"}:
             # Only the producer's source-bound lifecycle authority grants this
             # context. Native reconstruction must not promote retained work.

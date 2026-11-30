@@ -708,6 +708,7 @@ def _snapshot_attributes(source_type: str, record: Mapping[str, Any]) -> dict[st
             "title": record.get("title"),
             "key": record.get("key"),
             "project_id": record.get("project_id"),
+            "parent_issue_id": record.get("parent_issue_id"),
         })
     elif source_type == "calendly":
         # Calendly records are already normalized by the collector. Retain

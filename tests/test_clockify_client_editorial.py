@@ -1,0 +1,194 @@
+import unittest
+
+from scripts import caveman_renderer, clockify_client_editorial as editorial
+
+
+class ClientDescriptionTests(unittest.TestCase):
+    def test_exact_suffix_rendered_from_evidence(self):
+        self.assertEqual(
+            caveman_renderer.render_invoice_description(
+                "TSTP", "Speaker Habit", "reviewed the removal of ELSA from the AI speech lab",
+                issue="SER-1234"),
+            "TSTP — Speaker Habit: reviewed the removal of ELSA from the AI speech lab [SER-1234]",
+        )
+        with self.assertRaises(caveman_renderer.CavemanValidationError):
+            caveman_renderer.render_invoice_description(
+                "TSTP", "Speaker Habit", "fixed the speech lab [SER-9999]", issue="SER-1234")
+
+    def test_internal_and_customer_details_fail_closed(self):
+        for detail in (
+            "seven defects", "10 failing regression tests", "commit ef999d9",
+            "branch main", "SES MessageId", "09:47:04 EET", "README line", "fix.py",
+            "disk quota", "sandbox failure", "live dispatch", "Run 2", "delayed handoff",
+            "token drain", "order 39857", "customer@example.invalid", "Jane Example",
+            "customer jane example", "recipient was Jane", "sent it to jane example", "sent for 39857",
+            "read report.pdf",
+        ):
+            with self.subTest(detail=detail), self.assertRaises(caveman_renderer.CavemanValidationError):
+                caveman_renderer.render_invoice_description(
+                    "TSTP", "Speaker Habit", f"reviewed {detail}", issue=None)
+
+    def test_safe_onboarding_wording(self):
+        self.assertEqual(caveman_renderer.render_invoice_description(
+            "MB", "Customer onboarding", "sent the third onboarding email to a new customer", issue=None),
+            "MB — Customer onboarding: sent the third onboarding email to a new customer")
+
+
+class EvidenceLinkTests(unittest.TestCase):
+    @staticmethod
+    def event(identity, *, session="a", role="user", text="", **attrs):
+        return {"evidence_id": identity, "source_type": "codex_sessions_event",
+                "source_ref": {"machine": "host", "session_id": session},
+                "attributes": {"role": role, "content": text, **attrs}}
+
+    def test_child_preferred_using_structured_parent_and_unrelated_issue_ignored(self):
+        events = [
+            self.event("task", text="Implement SER-21. Parent issue SER-20."),
+            self.event("other", session="b", text="Implement SER-99."),
+            {"evidence_id": "child", "source_type": "multica",
+             "source_ref": {"source_id": "child-id"},
+             "attributes": {"key": "SER-21", "parent_issue_id": "parent-id"}},
+            {"evidence_id": "parent", "source_type": "multica",
+             "source_ref": {"source_id": "parent-id"}, "attributes": {"key": "SER-20"}},
+        ]
+        index = editorial.IssueEvidence(events)
+        self.assertEqual(index.resolve(["task"]).issue, "SER-21")
+        self.assertIsNone(index.resolve(["unseen"]).issue)
+
+    def test_branch_scope_and_no_guess_from_agent_memory(self):
+        events = [
+            self.event("task", text="Code review of branch feat/ser-1855-retire-elsa."),
+            self.event("review", role="assistant", text="Reviewed the removal."),
+            self.event("memory", session="b", role="assistant", text="rg SER-2124 MEMORY.md"),
+        ]
+        index = editorial.IssueEvidence(events)
+        self.assertEqual(index.resolve(["review"]).issue, "SER-1855")
+        self.assertIsNone(index.resolve(["memory"]).issue)
+
+    def test_unrelated_issue_mentioned_in_same_session_is_not_a_link(self):
+        events = [
+            self.event("task", text="The FunnelKit side cart has Multica issue SER-2307."),
+            self.event("cleanup", role="assistant", text="Removed unused WordPress plugins."),
+        ]
+        index = editorial.IssueEvidence(events)
+        self.assertIsNone(index.resolve(["cleanup"], "removed inactive WordPress plugins").issue)
+        self.assertEqual(index.resolve(["cleanup"], "reviewed the FunnelKit side cart").issue, "SER-2307")
+
+    def test_two_sessions_link_only_via_shared_reviewed_commit(self):
+        events = [
+            self.event("review", text="Code review of branch feat/ser-77-speech (commit a1b2c3d)."),
+            self.event("implement", session="b", role="assistant", text="Implemented the speech feature in commit a1b2c3d."),
+            self.event("unrelated", session="c", role="assistant", text="Implemented in commit e9f8a7b."),
+        ]
+        index = editorial.IssueEvidence(events)
+        self.assertEqual(index.resolve(["implement"]).issue, "SER-77")
+        self.assertIsNone(index.resolve(["unrelated"]).issue)
+
+
+class InvoiceProposalTests(unittest.TestCase):
+    @staticmethod
+    def routes():
+        technical = {"prefix": "TSTP", "project_name": "TST Prep Level 2", "project_suffix": "bc17f7",
+                     "tag_names": ["Technical development"], "tag_suffixes": ["35aa9b54"], "billable": True}
+        writing = {"prefix": "TSTP", "project_name": "TST Prep Level 1", "project_suffix": "319d88",
+                   "tag_names": ["Content writing"], "tag_suffixes": ["2c078325"], "billable": True}
+        return technical, writing, {"session_routes": [technical, writing]}
+
+    def test_development_prototyping_and_code_review_take_level_two(self):
+        technical, folder, routing = self.routes()
+        for proof in ("Implemented the speech lab", "Prototyped the onboarding interface", "Code review of the speech lab"):
+            with self.subTest(proof=proof):
+                route, warning = editorial.select_work_route(folder, "content_writing", proof, routing)
+                self.assertIsNone(warning)
+                self.assertEqual((route["project_name"], route["tag_names"]),
+                                 (technical["project_name"], technical["tag_names"]))
+
+    def test_writing_is_distinguished_from_sending_an_email(self):
+        from scripts.clockify_sheet_publish import proposal_row
+        _, folder, routing = self.routes()
+        self.assertEqual(editorial.select_work_route(folder, "content_writing", "Wrote onboarding email copy", routing)[0],
+                         folder)
+        route, description, detail, warnings = editorial.prepare_activity(
+            {"action": "Sent", "object": "onboarding email", "outcome": "with SES MessageId"},
+            folder, internal_description="TSTP — Sent onboarding email with SES MessageId",
+            decision={"initiative": "customer onboarding", "result": "sent the third onboarding email",
+                      "work_type": "operations"},
+            link=editorial.IssueLink(None), routing=routing,
+        )
+        self.assertEqual(route["tag_names"], [])
+        self.assertFalse(route["billable"])
+        self.assertNotIn("SES", description)
+        self.assertIn("SES MessageId", detail["technical_detail"])
+        self.assertIn("invoice_issue_unresolved", {warning["type"] for warning in warnings})
+        proposal = {"review_activity_key": "wka-" + "a" * 24, "allocation_segment": 1,
+                    "client_project": "", "clockify_project_suffix": "", "tag_names": [], "tag_suffixes": [],
+                    "billable": False, "routing_disposition": "unresolved-routing", "review_warnings": warnings,
+                    "description": description, "invoice_editorial": detail,
+                    "start": "2026-11-29T10:00:00+02:00", "end": "2026-11-29T10:02:00+02:00",
+                    "duration_seconds": 120, "duration_minutes": 2}
+        sheet_row = proposal_row(proposal, "test")
+        self.assertEqual(sheet_row[8], description)
+        self.assertIn("SES MessageId", sheet_row[12])
+
+    def test_same_local_day_and_issue_cross_session_group_conserves_exact_seconds(self):
+        import datetime as dt
+        from scripts.clockify_review_batches import package_review_batches
+        from scripts.clockify_sheet_publish import stable_review_id, portfolio_row
+        from scripts.work_accounting_pipeline import _proposal
+        technical, _, _ = self.routes()
+
+        def proposal(number, timestamp, seconds, issue):
+            start = dt.datetime.fromisoformat(timestamp)
+            activity = {"activity_id": f"activity-{number}", "workstream_id": f"session-{number}",
+                        "invoice_editorial": {"contract": editorial.CONTRACT, "issue": issue,
+                            "issue_evidence_ids": [f"issue-proof-{number}"],
+                            "technical_detail": "Internal work details"}}
+            return _proposal(activity, technical, caveman_renderer.render_invoice_description(
+                "TSTP", "Speaker Habit", "reviewed the speech lab", issue=issue),
+                start, start + dt.timedelta(seconds=seconds), [f"evidence-{number}"], 1)
+
+        rows = [
+            proposal(1, "2026-11-29T08:00:00+00:00", 79, "SER-23"),
+            proposal(2, "2026-11-29T09:00:00+00:00", 94, "SER-23"),
+            proposal(3, "2026-11-29T22:00:00+00:00", 81, "SER-23"),
+            proposal(4, "2026-11-29T10:00:00+00:00", 77, "SER-24"),
+        ]
+        packaged = package_review_batches(
+            rows, editorial_descriptions={stable_review_id(row): row["description"] for row in rows},
+            work_contexts={stable_review_id(row): "issue:" + row["invoice_editorial"]["issue"] for row in rows},
+            accomplishment_batches=True, natural_batches=True, all_durations=True,
+        )
+        self.assertEqual(len(packaged["activities"]), 1)
+        group = packaged["activities"][0]
+        self.assertEqual(group["duration_seconds"], 173)
+        self.assertEqual(group["duration_seconds"], sum(s["duration_seconds"] for s in group["allocation_segments"]))
+        self.assertEqual(len(packaged["retained"]), 2)
+        self.assertTrue(group["description"].endswith(" [SER-23]"))
+        self.assertIn("Internal work details", portfolio_row(group, "test")[12])
+
+    def test_speaker_habit_combines_build_review_and_remaining_work(self):
+        technical, _, routing = self.routes()
+        facts = [
+            ("Diagnosed", "ELSA retirement", "blocked"),
+            ("Reviewed", "ELSA retirement branch", "completed"),
+            ("Implemented", "ELSA retirement stage", "completed"),
+            ("Implemented", "live dispatch", "completed"),
+            ("Reviewed", "live dispatch branch", "completed"),
+        ]
+        descriptions = []
+        for action, obj, lifecycle in facts:
+            with self.subTest(action=action, object=obj):
+                route, caption, _, warnings = editorial.prepare_activity(
+                    {"action": action, "object": obj, "lifecycle": lifecycle}, technical,
+                    internal_description=f"TSTP — {action} {obj} with 7 defects",
+                    decision={"work_type": "content_writing"}, link=editorial.IssueLink("SER-23", ("proof",)),
+                    routing=routing,
+                )
+                self.assertEqual(route["tag_names"], ["Technical development"])
+                self.assertFalse(warnings)
+                descriptions.append({"description": caption})
+        caption = editorial.combine_invoice_wording(
+            {"invoice_issue": "SER-23", "prepared_descriptions": descriptions})
+        self.assertEqual(caption, "TSTP — Speaker Habit: implemented and reviewed ELSA removal changes and "
+                         "identified remaining work and built and reviewed how the AI speech lab "
+                         "assigns work and tracks completion [SER-23]")

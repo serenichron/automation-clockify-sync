@@ -29,7 +29,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:
-    from scripts import caveman_renderer
+    from scripts import caveman_renderer, clockify_client_editorial
     from scripts import clockify_sync_collect as collector
     from scripts import evidence_ledger
     from scripts import meeting_reconciliation
@@ -38,6 +38,7 @@ try:
     from scripts import work_allocator
 except ModuleNotFoundError:
     import caveman_renderer  # type: ignore[no-redef]
+    import clockify_client_editorial  # type: ignore[no-redef]
     import clockify_sync_collect as collector  # type: ignore[no-redef]
     import evidence_ledger  # type: ignore[no-redef]
     import meeting_reconciliation  # type: ignore[no-redef]
@@ -3009,6 +3010,8 @@ def _proposal(
             "schema_version": activity.get("schema_version"),
         },
     }
+    if activity.get("invoice_editorial"):
+        proposal["invoice_editorial"] = copy.deepcopy(activity["invoice_editorial"])
     if route.get("routing_disposition") == "unresolved-routing":
         proposal["routing_disposition"] = "unresolved-routing"
     return proposal
@@ -3970,6 +3973,27 @@ def run_accounting(
     _write_json(run_dir / "semantic-analysis.json", analysis)
 
     events_by_id = {str(event["evidence_id"]): event for event in all_events}
+    editorial = clockify_client_editorial
+    issue_evidence = None
+    invoice_decisions = {}
+    sealed_editorial = _read_json(analysis_fixture).get("invoice_decisions") if analysis_fixture else None
+    if editorial.policy_enabled(routing) and (analysis_fixture is None or sealed_editorial is not None):
+        issue_evidence = editorial.IssueEvidence(all_events)
+        candidates = [activity for activity in analysis["activities"]
+                      if activity.get("lifecycle") not in {"planned", "noise"}]
+        if analysis_fixture is None:
+            endpoint = semantic_analyzer.AnalyzerEndpoint.from_env(
+                "CLOCKIFY_ANALYZER_PRIMARY", default_model=semantic_analyzer.DEFAULT_PRIMARY_MODEL)
+            if candidates and endpoint is None:
+                raise WorkAccountingError("client editorial requires the current Flash route")
+            if candidates:
+                invoice_decisions = editorial.editorial_decisions(candidates, issue_evidence, endpoint=endpoint)
+        else:
+            invoice_decisions = sealed_editorial
+            if not isinstance(invoice_decisions, dict) or set(invoice_decisions) != {
+                    activity["activity_id"] for activity in candidates}:
+                raise WorkAccountingError("replay lacks sealed client editorial decisions")
+        analysis["invoice_decisions"] = invoice_decisions
     existing = _existing_blocks(all_events)
     try:
         recordings, recording_exceptions = _recording_events(
@@ -4223,6 +4247,15 @@ def run_accounting(
                     })
                 continue
             description = str(rendered.description)
+        if issue_evidence is not None:
+            activity["technical_description"] = description
+            route, description, details, editorial_warnings = editorial.prepare_activity(
+                activity, route, internal_description=description, decision=invoice_decisions[activity_id],
+                link=issue_evidence.resolve(evidence_ids, editorial.activity_text(activity)), routing=routing,
+                preserve_route=corrected_route is not None or bool(meeting_events),
+            )
+            activity["invoice_editorial"] = details
+            routing_warnings.extend(editorial_warnings)
         activity["rendered_description"] = description
         if attempt is not None:
             assert meeting_id is not None
@@ -4345,7 +4378,7 @@ def run_accounting(
                     "activity_id": activity_id,
                     "client_project": route.get("project_name"),
                     "tag_names": list(route.get("tag_names", [])),
-                    "description": description,
+                    "description": corrected_description or description,
                     "provenance": {"evidence_ids": evidence_ids},
                 })
             continue
@@ -4458,10 +4491,18 @@ def run_accounting(
             route, warning = _unresolved_route()
             warnings.append(warning)
         start, end = _canonical_meeting_span(meeting, representative)
+        description = f"{route.get('prefix') or 'SC'} — Attended {title}"
+        if issue_evidence is not None:
+            route, description, details, editorial_warnings = editorial.prepare_activity(
+                attendance, route, internal_description=description,
+                decision={"initiative": "client meeting", "result": "attended the meeting"},
+                link=issue_evidence.resolve(entry["source_evidence_ids"]), routing=routing,
+                preserve_route=True,
+            )
+            attendance["invoice_editorial"] = details
+            warnings.extend(editorial_warnings)
         proposal = _proposal(
-            attendance,
-            route, f"{route.get('prefix') or 'SC'} — Attended {title}",
-            start, end, entry["source_evidence_ids"], 1,
+            attendance, route, description, start, end, entry["source_evidence_ids"], 1,
             review_warnings=warnings,
         )
         proposal["provenance"] = {
@@ -4824,8 +4865,16 @@ def run_accounting(
             ambiguous.append({"id": meeting_id, "reason": "eligible Fathom meeting has no semantic activity", "exception_kind": "missing_meeting_activity", "evidence_ids": status["source_evidence_ids"]})
 
     proposals.sort(key=lambda value: (value["start"], value["candidate_key"]))
+    regression_proposals = proposals
+    if issue_evidence is not None and regression_cases:
+        technical_by_id = {activity["activity_id"]: activity["technical_description"]
+                           for activity in analysis["activities"] if "technical_description" in activity}
+        regression_proposals = [
+            {**row, "description": technical_by_id.get(row["activity_id"], row["description"])}
+            for row in proposals
+        ]
     correction_regression = review_corrections.evaluate_regression_cases(
-        regression_cases, [*proposals, *correction_observations]
+        regression_cases, [*regression_proposals, *correction_observations]
     )
     failed_targets: dict[tuple[str, str], dict[str, Any]] = {}
     for regression in correction_regression["results"]:

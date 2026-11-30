@@ -3384,6 +3384,7 @@ def _multica_sanitized_issues(
             "description": row.get("description"),
             "status": row.get("status"),
             "project_id": row.get("project_id") or row.get("projectId"),
+            **({"parent_issue_id": row["parent_issue_id"]} if row.get("parent_issue_id") else {}),
             "created_at": row.get("created_at") or row.get("createdAt"),
             "updated_at": row.get("updated_at") or row.get("updatedAt"),
             "completed_at": row.get("completed_at") or row.get("completedAt"),

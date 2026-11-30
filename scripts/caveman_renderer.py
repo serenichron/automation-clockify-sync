@@ -231,3 +231,112 @@ def try_render_caveman_description(value: CavemanParts | Mapping[str, Any]) -> R
 # Compact aliases for pipeline integrations.
 render = render_caveman_description
 try_render = try_render_caveman_description
+
+
+INVOICE_ISSUE_RE = re.compile(r"SER-[1-9][0-9]*")
+_INVOICE_INTERNAL_RE = re.compile(
+    r"\b(?:commit(?:s|ted)?|branches?|branch|diffs?|defects?|sandboxes?|sandbox|quotas?|"
+    r"dispatch(?:ed|es|ing)?|runs?|handoffs?|tokens?|message[\s_-]*ids?|"
+    r"readme|changelog|regression tests?|unit tests?|integration tests?|"
+    r"sha[- ]?\d+|stdout|stderr|stack trace)\b|"
+    r"\b\d+(?:[,.]\d+)*\s+(?:[\w-]+\s+){0,3}(?:tests?|assertions?|bugs?)\b|"
+    r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b|"
+    r"\b\d+\s*(?:tests?|defects?)\b|\b[\w.-]+\.(?:txt|csv|tsv|log|pdf|docx|xlsx|xml|html|sql)\b|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b",
+    re.I,
+)
+_INVOICE_PERSON_OR_ID_RE = re.compile(
+    r"\b(?:orders?|customers?|students?|users?|receipts?|tickets?|transactions?|subscribers?|"
+    r"recipients?|participants?|payments?|invoices?|accounts?)\s*(?:"
+    r"(?:number|no\.?|id|ref(?:erence)?|was|is|named|name|at)\s*[:#=]?\s*[\w-]+|"
+    r"[:#=]?\s*[A-Z]*\d[\w-]*\b)|"
+    r"\b(?:mr|mrs|ms|dr|prof)\.\s*\w+|\b[0-9]{5,}\b|\b\+?\d(?:[\s().-]*\d){7,}\b",
+    re.I,
+)
+_INVOICE_ENTITY_RE = re.compile(r"[^\W\d_][\w’'-]*", re.UNICODE)
+_INVOICE_COMMON_WORDS = frozenset({
+    "a", "an", "the", "and", "customer", "student", "client", "user", "team", "service",
+    "onboarding", "operations", "support", "content", "website", "platform", "sales", "marketing",
+    "development", "management", "monthly", "internal", "planning", "learning", "speech", "lab",
+    "education", "campaign", "email", "work", "delivery", "product", "training", "account",
+    "review", "reviewed", "verified", "sent", "prepared", "improved", "built", "fixed", "updated",
+    "implemented", "investigated", "removed", "tested", "added", "planned", "delivered", "checked",
+    "helped", "coordinated", "published", "wrote", "attended", "discussed", "confirmed", "created",
+    "removed", "simplified", "reviewing", "delivery", "workflow", "follow-up", "followup", "access",
+    "readiness", "assessment", "verification", "quality", "integration", "automation", "maintenance",
+    "progress", "reporting", "tracking", "monitoring", "availability", "translation", "reliability",
+    "improvements", "testing", "workflows", "design", "updating", "restored", "analyzed", "consulted",
+    "resolved", "identified", "evaluated", "compared", "deployed", "completed", "corrected", "investigated",
+})
+
+
+INVOICE_PUBLIC_TERMS = (
+    "Speaker Habit", "ELSA", "AI", "AI Lab", "TST Prep", "TOEFL", "WordPress", "WooCommerce",
+    "Clockify", "Multica", "Reset Feminin", "Google Sheets", "Google", "Shopify", "Calendly", "Fathom",
+    "Cloudflare", "OpenAI", "ChatGPT", "Slack", "PayPal", "Stripe", "SEO", "CRM", "PDF", "LMS",
+)
+
+
+def _invoice_entities(value: str, public_terms: tuple[str, ...]) -> None:
+    # Explicit product/initiative terms can contain proper names. Arbitrary
+    # person-name-shaped output never passes on the model's word alone.
+    for term in sorted(public_terms, key=len, reverse=True):
+        value = re.sub(r"(?<!\w)" + re.escape(term) + r"(?!\w)", " ", value, flags=re.I)
+    for word in _INVOICE_ENTITY_RE.findall(value):
+        if (word[0].isupper() or any(char.isupper() for char in word[1:])) and word.casefold() not in _INVOICE_COMMON_WORDS:
+            raise CavemanValidationError("description contains an unapproved proper name")
+    if re.search(
+        r"\b(?:customer|recipient|student|subscriber|user|client)\s+"
+        r"(?!(?:onboarding|support|access|payment|accounts?|experience|"
+        r"emails?|notifications?|messages?|inquiries|requests?|feedback|"
+        r"journey|service|communications?|can|could|by|with|to|for|and|from|"
+        r"who|that|after|before|was|received|success)\b)[a-z][a-z’'-]+\s+[a-z][a-z’'-]+",
+        value, re.I,
+    ):
+        raise CavemanValidationError("description may contain a personal name")
+    if re.search(
+        r"\b(?:emailed|messaged|phoned|contacted|sent\b.{0,65}\bto)\s+"
+        r"(?!(?:a|an|the|new|existing|returning|all|our|their|customers?|"
+        r"users?|students?|subscribers?|clients?|participants?|support|staff)\b)"
+        r"[a-z][a-z’'-]+\s+[a-z][a-z’'-]+",
+        value, re.I,
+    ):
+        raise CavemanValidationError("description may identify an individual recipient")
+
+
+def render_invoice_description(
+    prefix: str, initiative: str, result: str, *, issue: str | None,
+    public_terms: tuple[str, ...] = (),
+) -> str:
+    """Render client prose and append only the independently resolved issue."""
+    initiative = _part(initiative, "initiative")
+    result = _part(result, "result")
+    if ":" in initiative or len(initiative) > 65 or len(result) > 200:
+        raise CavemanValidationError("invalid invoice initiative or result")
+    if issue is not None and (not isinstance(issue, str) or not INVOICE_ISSUE_RE.fullmatch(issue)):
+        raise CavemanValidationError("invalid evidenced issue")
+    body = f"{initiative[0].upper() + initiative[1:]}: {result}"
+    description = f"{prefix} — {body}"
+    validate_client_description(description)
+    if (re.search(r"\bSER-\d+\b", body, re.I)
+            or _INVOICE_INTERNAL_RE.search(body) or _INVOICE_PERSON_OR_ID_RE.search(body)):
+        raise CavemanValidationError("description contains an internal or personal identifier")
+    _invoice_entities(body, (*public_terms, *INVOICE_PUBLIC_TERMS))
+    return f"{description} [{issue}]" if issue else description
+
+
+def validate_invoice_description(
+    description: str, *, issue: str | None, public_terms: tuple[str, ...] = (),
+) -> str:
+    if not isinstance(description, str):
+        raise CavemanValidationError("invoice description must be text")
+    prefix, separator, body = description.partition(" — ")
+    initiative, colon, result = body.partition(": ")
+    suffix = f" [{issue}]" if issue else ""
+    if not (separator and colon) or not body.endswith(suffix):
+        raise CavemanValidationError("invoice description does not match its evidence binding")
+    if suffix:
+        result = result.removesuffix(suffix)
+    rendered = render_invoice_description(prefix, initiative, result, issue=issue, public_terms=public_terms)
+    if rendered != description:
+        raise CavemanValidationError("invoice description differs from its validated form")
+    return description

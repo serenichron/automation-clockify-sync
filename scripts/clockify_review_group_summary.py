@@ -65,7 +65,10 @@ def _wording_problem(description: str, group: Mapping[str, Any], *, contract_ver
         if _INTERNAL_JOURNAL_RE.search(description):
             return "Describe the client-facing accomplishment without internal journal or execution-status wording."
     try:
-        caveman_renderer.validate_client_description(description if group["prefix"] else "Work — " + description)
+        if group.get("invoice_wording"):
+            caveman_renderer.validate_invoice_description(description, issue=None)
+        else:
+            caveman_renderer.validate_client_description(description if group["prefix"] else "Work — " + description)
     except caveman_renderer.CavemanValidationError:
         return "Rewrite as concise client-facing wording without hashes, test counts, commands or internal execution details."
     if re.search(r"\bSER-\d+\b|\b(?:issue|ticket|task|jira|multica|linear)\s+(?:task\s+)?[A-Z][A-Z0-9]{1,11}-\d+\b",
@@ -104,8 +107,12 @@ def _project(activities: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, An
         originals[identity] = activity
         children_seen.update(children)
         descriptions = [item["description"] for item in prepared]
+        invoice = activity.get("invoice_issue")
+        if invoice:
+            descriptions = [caveman_renderer.validate_invoice_description(description, issue=invoice)
+                            .removesuffix(f" [{invoice}]") for description in descriptions]
         singleton_context = {"prefix": descriptions[0].split(" — ", 1)[0] if " — " in descriptions[0] else "",
-                             "children": [{"description": descriptions[0]}]}
+                             "children": [{"description": descriptions[0]}], "invoice_wording": bool(invoice)}
         if len(set(descriptions)) <= 1 and _wording_problem(descriptions[0], singleton_context) is None:
             continue
         project = activity.get("client_project")
@@ -120,6 +127,7 @@ def _project(activities: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, An
         binding = hashlib.sha256(semantic.canonical_json(activity).encode("utf-8")).hexdigest()
         projected.append({"group_ref": f"G{len(projected) + 1}", "binding_sha256": binding,
                           "project": project, "prefix": prefix,
+                          **({"invoice_wording": True} if invoice else {}),
                           "children": [{"child_ref": f"C{index + 1}", "description": description}
                                        for index, description in enumerate(descriptions)]})
         if re.search(r"(?:pvi-[a-f0-9]{24}|wka-[a-f0-9]{24}(?:-s[0-9]{2,})?)",
@@ -150,6 +158,9 @@ def _body(groups: list[dict[str, Any]], endpoint: semantic.AnalyzerEndpoint, sta
                else (V2_REVIEW_PROMPT_VERSION if review else V2_PROMPT_VERSION) if contract_version == 2
                else (FRESH_REVIEW_PROMPT_VERSION if review else FRESH_PROMPT_VERSION) if contract_version == 3
                else (ACCOMPLISHMENT_REVIEW_PROMPT_VERSION if review else ACCOMPLISHMENT_PROMPT_VERSION))
+    invoice_wording = any(group.get("invoice_wording") for group in groups)
+    if invoice_wording:
+        version += "-invoice-v1"
     payload = {"prompt_version": version,
                "stage": stage, "groups": groups}
     shared = (
@@ -206,6 +217,13 @@ def _body(groups: list[dict[str, Any]], endpoint: semantic.AnalyzerEndpoint, sta
             "and its business purpose; omit incidental counts, versions and metrics. Omit execution telemetry, "
             "source filenames and hash-parity mechanics. Preserve limitations and lifecycle/status truth "
             "and cover all material child outcomes."
+        )
+    if invoice_wording:
+        instruction += (
+            " For records marked invoice_wording, use 'Prefix — Initiative: plain-language result'. "
+            "Do not include any issue key, order number, customer name, email, internal jargon, or filename. "
+            "Use lowercase other than the prefix, the first letter of the initiative, and supported product names. "
+            "Cover all material client outcomes and preserve any limitations in 200 characters after the initiative."
         )
     return {"model": endpoint.model, "temperature": 0, "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": shared + instruction},
@@ -382,8 +400,11 @@ def summarize_groups(activities: Sequence[Mapping[str, Any]], *, cache: semantic
                 candidates.update(repaired)
             for group in chunk:
                 native = originals[group["group_ref"]]
+                description = candidates[group["group_ref"]]["description"]
+                if issue := native.get("invoice_issue"):
+                    description += f" [{issue}]"
                 overlay[native["review_id"]] = {"child_review_ids": list(native["child_review_ids"]),
-                    "description": candidates[group["group_ref"]]["description"]}
+                    "description": description}
         return overlay
     except (semantic.AnalyzerTimeoutError, semantic.AnalyzerTransportError,
             semantic.AnalyzerQuotaDeferred, OSError) as error:
