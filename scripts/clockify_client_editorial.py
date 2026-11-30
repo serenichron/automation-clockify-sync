@@ -335,8 +335,16 @@ def request_editorial(items: list[dict[str, Any]], endpoint: semantic.AnalyzerEn
 def select_work_route(route: Mapping[str, Any], work_type: str, evidence_text: str,
                       routing: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:
     """Keep the client hint, choose a known project/tag from the actual work."""
-    routes = [*routing.get("session_routes", []), *routing.get("meeting_routes", [])]
     prefix = route.get("base_prefix") or route.get("prefix")
+    billing_clients = (routing.get("billing_caps") or {}).get("project_clients", {})
+    billing_client = billing_clients.get(route.get("project_suffix"))
+    # Rate levels for a client share its accounting cap. A route in a
+    # different cap pool cannot reuse the original allocation authority.
+    routes = [
+        option for option in [*routing.get("session_routes", []), *routing.get("meeting_routes", [])]
+        if option.get("prefix") == prefix
+        and billing_clients.get(option.get("project_suffix")) == billing_client
+    ]
     tags = set(route.get("tag_names") or [])
     if _CODE.search(evidence_text) and work_type != "system_development":
         work_type = "technical_development"
@@ -347,7 +355,7 @@ def select_work_route(route: Mapping[str, Any], work_type: str, evidence_text: s
             "Technical development", "System development")
         for tag in expected:
             for option in routes:
-                if (option.get("prefix") == prefix and option.get("tag_names") == [tag]
+                if (option.get("tag_names") == [tag]
                         and str(option.get("project_name") or "").endswith("Level 2")):
                     return {**option, "prefix": route.get("prefix"), "confidence": route.get("confidence")}, None
         return dict(route), ROUTING_NOTICE
@@ -364,7 +372,7 @@ def select_work_route(route: Mapping[str, Any], work_type: str, evidence_text: s
         return dict(route), None
     for option in routes:
         option_tags = set(option.get("tag_names") or [])
-        if option.get("prefix") == prefix and option_tags and option_tags <= acceptable_tags:
+        if option_tags and option_tags <= acceptable_tags:
             return {**option, "prefix": route.get("prefix"), "confidence": route.get("confidence")}, None
     return dict(route), ROUTING_NOTICE
 

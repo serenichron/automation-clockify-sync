@@ -3976,6 +3976,7 @@ def run_accounting(
     editorial = clockify_client_editorial
     issue_evidence = None
     invoice_decisions = {}
+    invoice_overlays = {}
     sealed_editorial = _read_json(analysis_fixture).get("invoice_decisions") if analysis_fixture else None
     if editorial.policy_enabled(routing) and (analysis_fixture is None or sealed_editorial is not None):
         issue_evidence = editorial.IssueEvidence(all_events)
@@ -4248,14 +4249,11 @@ def run_accounting(
                 continue
             description = str(rendered.description)
         if issue_evidence is not None:
-            activity["technical_description"] = description
-            route, description, details, editorial_warnings = editorial.prepare_activity(
+            invoice_overlays[activity_id] = editorial.prepare_activity(
                 activity, route, internal_description=description, decision=invoice_decisions[activity_id],
                 link=issue_evidence.resolve(evidence_ids, editorial.activity_text(activity)), routing=routing,
                 preserve_route=corrected_route is not None or bool(meeting_events),
             )
-            activity["invoice_editorial"] = details
-            routing_warnings.extend(editorial_warnings)
         activity["rendered_description"] = description
         if attempt is not None:
             assert meeting_id is not None
@@ -4378,7 +4376,7 @@ def run_accounting(
                     "activity_id": activity_id,
                     "client_project": route.get("project_name"),
                     "tag_names": list(route.get("tag_names", [])),
-                    "description": corrected_description or description,
+                    "description": description,
                     "provenance": {"evidence_ids": evidence_ids},
                 })
             continue
@@ -4493,14 +4491,12 @@ def run_accounting(
         start, end = _canonical_meeting_span(meeting, representative)
         description = f"{route.get('prefix') or 'SC'} — Attended {title}"
         if issue_evidence is not None:
-            route, description, details, editorial_warnings = editorial.prepare_activity(
+            invoice_overlays[attendance["activity_id"]] = editorial.prepare_activity(
                 attendance, route, internal_description=description,
                 decision={"initiative": "client meeting", "result": "attended the meeting"},
                 link=issue_evidence.resolve(entry["source_evidence_ids"]), routing=routing,
                 preserve_route=True,
             )
-            attendance["invoice_editorial"] = details
-            warnings.extend(editorial_warnings)
         proposal = _proposal(
             attendance, route, description, start, end, entry["source_evidence_ids"], 1,
             review_warnings=warnings,
@@ -4865,16 +4861,8 @@ def run_accounting(
             ambiguous.append({"id": meeting_id, "reason": "eligible Fathom meeting has no semantic activity", "exception_kind": "missing_meeting_activity", "evidence_ids": status["source_evidence_ids"]})
 
     proposals.sort(key=lambda value: (value["start"], value["candidate_key"]))
-    regression_proposals = proposals
-    if issue_evidence is not None and regression_cases:
-        technical_by_id = {activity["activity_id"]: activity["technical_description"]
-                           for activity in analysis["activities"] if "technical_description" in activity}
-        regression_proposals = [
-            {**row, "description": technical_by_id.get(row["activity_id"], row["description"])}
-            for row in proposals
-        ]
     correction_regression = review_corrections.evaluate_regression_cases(
-        regression_cases, [*regression_proposals, *correction_observations]
+        regression_cases, [*proposals, *correction_observations]
     )
     failed_targets: dict[tuple[str, str], dict[str, Any]] = {}
     for regression in correction_regression["results"]:
@@ -4955,6 +4943,29 @@ def run_accounting(
             proposals, allocation, billing, billing_policy, skipped,
             recovery_records, activity_context,
         )
+    # Accounting, fixed credits and billing caps own the exact time windows.
+    # Apply the work-type classification to those proposals so clearing an
+    # uncertain route or changing rates cannot free capacity or add seconds.
+    if issue_evidence is not None:
+        analysis_activities = {activity["activity_id"]: activity for activity in analysis["activities"]}
+        for proposal in proposals:
+            invoice_route, caption, details, warnings = invoice_overlays[proposal["activity_id"]]
+            if activity := analysis_activities.get(proposal["activity_id"]):
+                activity.setdefault("technical_description", activity.get("rendered_description"))
+                activity.update(rendered_description=caption, invoice_editorial=details)
+            proposal.update(
+                client_project=invoice_route["project_name"],
+                clockify_project_suffix=invoice_route["project_suffix"],
+                tag_names=list(invoice_route.get("tag_names", [])),
+                tag_suffixes=list(invoice_route.get("tag_suffixes", [])),
+                billable=invoice_route.get("billable", True),
+                description=caption,
+                rendered_description=caption,
+                invoice_editorial=copy.deepcopy(details),
+                review_warnings=[*proposal["review_warnings"], *warnings],
+            )
+            if invoice_route.get("routing_disposition") == "unresolved-routing":
+                proposal["routing_disposition"] = "unresolved-routing"
     for index, proposal in enumerate(proposals, 1):
         proposal["id"] = f"P{index:03d}"
     ambiguous.sort(key=lambda value: (str(value.get("exception_kind")), str(value.get("id"))))
