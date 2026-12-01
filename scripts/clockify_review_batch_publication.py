@@ -340,14 +340,18 @@ def _session_grouping_events(handle: Mapping[str, Any] | None, source_dir: Path
             return {}
         projected = {"evidence_id": identity, "source_ref": dict(ref),
                      "source_type": event.get("source_type")}
+        attributes = event.get("attributes")
+        attributes = attributes if isinstance(attributes, Mapping) else {}
+        projected["attributes"] = {key: attributes[key] for key in (
+            "key", "title", "parent_issue_id", "role", "kind", "content", "first_user_message"
+        ) if key in attributes}
         if event.get("source_type") == "repository_events":
-            attributes = event.get("attributes")
-            attributes = attributes if isinstance(attributes, Mapping) else {}
-            root = attributes.get("repository_root")
-            if "repository_root" not in attributes:
+            if "repository_root" in attributes:
+                root = attributes["repository_root"]
+            else:
                 source_id = ref.get("source_id")
                 root = source_id.split(":", 1)[0] if isinstance(source_id, str) else None
-            projected["attributes"] = {"repository_root": root}
+            projected["attributes"]["repository_root"] = root
         events[identity] = projected
     return events
 
@@ -555,12 +559,21 @@ def _derive_authority(proposals: Sequence[Mapping[str, Any]], authority: Mapping
                     description = proposal["description"]
                     if factual_attendance:
                         reasons = []
-        if accomplishment and not invoice and not reasons:
-            reviewed = activities.get(target, [])
-            editorial = (reviewed[0] if len(reviewed) == 1 and reviewed[0].get("rendered_description") == description
-                         else {"rendered_description": description})
+        if accomplishment and corrected is not None and editorial.policy_enabled(routing):
             try:
-                description = _structured_editorial_description(editorial, proposal, accomplishment=True)
+                if invoice:
+                    editorial.validate_row(proposal)
+                else:
+                    caveman_renderer.validate_invoice_text(description)
+            except caveman_renderer.CavemanValidationError:
+                reasons.append("unsafe_explicit_invoice_correction")
+        if accomplishment and not invoice and not reasons and not (
+                corrected is not None and editorial.policy_enabled(routing)):
+            reviewed = activities.get(target, [])
+            wording_source = (reviewed[0] if len(reviewed) == 1 and reviewed[0].get("rendered_description") == description
+                              else {"rendered_description": description})
+            try:
+                description = _structured_editorial_description(wording_source, proposal, accomplishment=True)
             except ValueError as error:
                 reasons.append(str(error))
         unsafe = [] if invoice else repair.repair_reasons(description)

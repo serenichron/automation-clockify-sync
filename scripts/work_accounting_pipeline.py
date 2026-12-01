@@ -944,7 +944,7 @@ def _analysis_events(
     }
     for index, event in enumerate(event_list):
         source_type = str(event.get("source_type") or "")
-        if source_type == "clockify":
+        if source_type in {"clockify", "multica_issue_identity"}:
             continue
         if source_type in {"fathom", "calendly"}:
             eligible, exclusion = _meeting_is_eligible(event, member_identities)
@@ -4861,6 +4861,47 @@ def run_accounting(
             ambiguous.append({"id": meeting_id, "reason": "eligible Fathom meeting has no semantic activity", "exception_kind": "missing_meeting_activity", "evidence_ids": status["source_evidence_ids"]})
 
     proposals.sort(key=lambda value: (value["start"], value["candidate_key"]))
+    if issue_evidence is not None and billing is not None and billing_policy is not None:
+        proposals, allocation = _enforce_final_billing_caps(
+            proposals, allocation, billing, billing_policy, skipped,
+            recovery_records, activity_context,
+        )
+    # Accounting, fixed credits and billing caps own the exact time windows.
+    # Apply the work-type classification to those proposals so clearing an
+    # uncertain route or changing rates cannot free capacity or add seconds.
+    if issue_evidence is not None:
+        analysis_activities = {activity["activity_id"]: activity for activity in analysis["activities"]}
+        for proposal in proposals:
+            invoice_route, caption, details, warnings = invoice_overlays[proposal["activity_id"]]
+            corrected = _description_from_review_correction(proposal, regression_cases)
+            if corrected is not None:
+                # The human's exact wording is authoritative. Legacy
+                # corrections can stay in their original wording contract.
+                caption = corrected
+                try:
+                    caveman_renderer.validate_invoice_description(caption, issue=details["issue"])
+                except caveman_renderer.CavemanValidationError:
+                    details = None
+                warnings = [warning for warning in warnings if warning["type"] != "invoice_wording_unresolved"]
+            if activity := analysis_activities.get(proposal["activity_id"]):
+                activity.setdefault("technical_description", activity.get("rendered_description"))
+                activity["rendered_description"] = caption
+                if details is not None:
+                    activity["invoice_editorial"] = details
+            proposal.update(
+                client_project=invoice_route["project_name"],
+                clockify_project_suffix=invoice_route["project_suffix"],
+                tag_names=list(invoice_route.get("tag_names", [])),
+                tag_suffixes=list(invoice_route.get("tag_suffixes", [])),
+                billable=invoice_route.get("billable", True),
+                description=caption,
+                rendered_description=caption,
+                review_warnings=[*proposal["review_warnings"], *warnings],
+            )
+            if details is not None:
+                proposal["invoice_editorial"] = copy.deepcopy(details)
+            if invoice_route.get("routing_disposition") == "unresolved-routing":
+                proposal["routing_disposition"] = "unresolved-routing"
     correction_regression = review_corrections.evaluate_regression_cases(
         regression_cases, [*proposals, *correction_observations]
     )
@@ -4938,34 +4979,11 @@ def run_accounting(
                     "evidence_fingerprint": target[1],
                     "regression_case_ids": sorted(failure["regression_case_ids"]),
                 })
-    if billing is not None and billing_policy is not None:
+    if issue_evidence is None and billing is not None and billing_policy is not None:
         proposals, allocation = _enforce_final_billing_caps(
             proposals, allocation, billing, billing_policy, skipped,
             recovery_records, activity_context,
         )
-    # Accounting, fixed credits and billing caps own the exact time windows.
-    # Apply the work-type classification to those proposals so clearing an
-    # uncertain route or changing rates cannot free capacity or add seconds.
-    if issue_evidence is not None:
-        analysis_activities = {activity["activity_id"]: activity for activity in analysis["activities"]}
-        for proposal in proposals:
-            invoice_route, caption, details, warnings = invoice_overlays[proposal["activity_id"]]
-            if activity := analysis_activities.get(proposal["activity_id"]):
-                activity.setdefault("technical_description", activity.get("rendered_description"))
-                activity.update(rendered_description=caption, invoice_editorial=details)
-            proposal.update(
-                client_project=invoice_route["project_name"],
-                clockify_project_suffix=invoice_route["project_suffix"],
-                tag_names=list(invoice_route.get("tag_names", [])),
-                tag_suffixes=list(invoice_route.get("tag_suffixes", [])),
-                billable=invoice_route.get("billable", True),
-                description=caption,
-                rendered_description=caption,
-                invoice_editorial=copy.deepcopy(details),
-                review_warnings=[*proposal["review_warnings"], *warnings],
-            )
-            if invoice_route.get("routing_disposition") == "unresolved-routing":
-                proposal["routing_disposition"] = "unresolved-routing"
     for index, proposal in enumerate(proposals, 1):
         proposal["id"] = f"P{index:03d}"
     ambiguous.sort(key=lambda value: (str(value.get("exception_kind")), str(value.get("id"))))

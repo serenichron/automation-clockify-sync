@@ -593,6 +593,8 @@ def _group_payloads(group: Mapping[str, Any], route: Mapping[str, Any], *,
                     child_descriptions: bool = False) -> list[tuple[str, dict[str, Any], int]]:
     # Validate the existing exact-second segment contract, but do not merge
     # touching windows: original child IDs must remain one-to-one with intents.
+    if group.get("invoice_review_only") is True:
+        raise NativePostError("invoice group requires wording or billing route review before posting")
     legacy._merged_segments(group)
     if route["billable"] is not group["billable"]:
         raise NativePostError("review batch billable route differs from original sources")
@@ -627,6 +629,7 @@ def _validate_review_batch_plan(plan: Mapping[str, Any]) -> None:
             raise NativePostError("grouped posting entries lack original source binding")
         return
     groups, _ = _review_batch_groups(binding, str(plan["timezone"]))
+    groups = {identity: group for identity, group in groups.items() if not group.get("invoice_review_only")}
     if "current_presentation" in binding:
         from scripts import clockify_review_batch_publication as prepared
         if prepared._current_presentation_rows(binding["current_presentation"],
@@ -702,6 +705,10 @@ def build_plan(document: Mapping[str, Any], *, capture_sha256: str, routing: Map
                                  **({"deterministic_merges": review_batch_deterministic_merges}
                                     if review_batch_deterministic_merges is not None else {})})
         groups, batch_sources = _review_batch_groups(binding, timezone)
+        rows = [(number, row) for number, row in rows
+                if not groups.get(str(row["Review ID"]).strip(), {}).get("invoice_review_only")]
+        if not rows:
+            raise NativePostError("native Sheet capture contains only invoice groups that require review")
         if review_batch_current_presentation is not None:
             from scripts import clockify_review_batch_publication as prepared
             try:

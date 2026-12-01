@@ -289,6 +289,42 @@ INVOICE_PUBLIC_TERMS = (
 )
 
 
+_PERSON_NAME_SLOT = (
+    r"\s+(?P<name>[^\W\d_][^\W\d_’'-]*(?:\s+[^\W\d_][^\W\d_’'-]*){0,3}?)"
+    r"(?=\s+(?:with|about|for|to|on|at|via|during|regarding|after|before|and)\b|[,.!?:;]|$)"
+)
+_PERSON_SLOTS = (
+    re.compile(r"\b(?:help(?:ed)?|assist(?:ed)?|met(?: with)?|spoke (?:to|with)|talked (?:to|with)|"
+               r"emailed|messaged|phoned|contacted|called|sent\b[^;.!?]{0,65}?\bto)"
+               + _PERSON_NAME_SLOT, re.I),
+    re.compile(r"\b(?:customer|recipient|subscriber|client|student|attendee)(?:\s+(?:named|was|is))?"
+               + _PERSON_NAME_SLOT, re.I),
+)
+_SAFE_CONTACT_OBJECTS = _INVOICE_COMMON_WORDS | {
+    "new", "existing", "returning", "all", "staff", "users", "customers", "clients",
+    "students", "subscribers", "members", "applicants", "participants", "team",
+    "reviewers", "vendors", "partners", "providers", "organizers", "attendees",
+    "prospects", "candidates", "organizer", "private", "person", "groups",
+}
+
+
+def filter_invoice_people(value: str, public_terms: tuple[str, ...] = (), *, mask: bool) -> str:
+    approved = {term.casefold() for term in (*public_terms, *INVOICE_PUBLIC_TERMS)}
+
+    def replace(match: re.Match[str]) -> str:
+        name = match["name"]
+        words = name.casefold().split()
+        if words[0] in _SAFE_CONTACT_OBJECTS or name.casefold() in approved:
+            return match.group()
+        if not mask:
+            raise CavemanValidationError("description may identify an individual")
+        return match.group()[:match.start("name") - match.start()] + "[person removed]"
+
+    for pattern in _PERSON_SLOTS:
+        value = pattern.sub(replace, value)
+    return value
+
+
 def _invoice_entities(value: str, public_terms: tuple[str, ...]) -> None:
     # Explicit product/initiative terms can contain proper names. Arbitrary
     # person-name-shaped output never passes on the model's word alone.
@@ -316,6 +352,17 @@ def _invoice_entities(value: str, public_terms: tuple[str, ...]) -> None:
         raise CavemanValidationError("description may identify an individual recipient")
 
 
+def validate_invoice_text(description: str, *, public_terms: tuple[str, ...] = ()) -> None:
+    """Apply the client safety checks to invoice text without a tracker suffix."""
+    validate_client_description(description)
+    body = description.split(" — ", 1)[1]
+    if (re.search(r"\bSER-\d+\b", body, re.I)
+            or _INVOICE_INTERNAL_RE.search(body) or _INVOICE_PERSON_OR_ID_RE.search(body)):
+        raise CavemanValidationError("description contains an internal or personal identifier")
+    filter_invoice_people(body, public_terms, mask=False)
+    _invoice_entities(body, (*public_terms, *INVOICE_PUBLIC_TERMS))
+
+
 def render_invoice_description(
     prefix: str, initiative: str, result: str, *, issue: str | None,
     public_terms: tuple[str, ...] = (),
@@ -329,11 +376,7 @@ def render_invoice_description(
         raise CavemanValidationError("invalid evidenced issue")
     body = f"{initiative[0].upper() + initiative[1:]}: {result}"
     description = f"{prefix} — {body}"
-    validate_client_description(description)
-    if (re.search(r"\bSER-\d+\b", body, re.I)
-            or _INVOICE_INTERNAL_RE.search(body) or _INVOICE_PERSON_OR_ID_RE.search(body)):
-        raise CavemanValidationError("description contains an internal or personal identifier")
-    _invoice_entities(body, (*public_terms, *INVOICE_PUBLIC_TERMS))
+    validate_invoice_text(description, public_terms=public_terms)
     return f"{description} [{issue}]" if issue else description
 
 

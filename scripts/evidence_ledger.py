@@ -894,6 +894,16 @@ def _session_event(
     )
 
 
+def multica_issue_identity(record: Mapping[str, Any]) -> EvidenceEvent:
+    """A trusted collector identity corroborates references without asserting timed work."""
+    return evidence_event(
+        "multica_issue_identity",
+        {"source_type": "multica", "source_id": record["id"]},
+        attributes=_compact_mapping({"key": record["key"], "title": record.get("title"),
+                                     "parent_issue_id": record.get("parent_issue_id")}),
+    )
+
+
 def normalize_collector_snapshot(snapshot: Mapping[str, Any]) -> list[EvidenceEvent]:
     """Normalize collector snapshots without network access or effort allocation.
 
@@ -922,6 +932,7 @@ def normalize_collector_snapshot(snapshot: Mapping[str, Any]) -> list[EvidenceEv
     multica = snapshot.get("multica_issues")
     if isinstance(multica, Mapping) and multica.get("source_version") == "multica-issues-with-comment-history/v1":
         events.extend(_multica_comment_event(record) for record in _records(multica.get("comments", [])))
+        events.extend(multica_issue_identity(record) for record in _records(multica.get("issue_identities", [])))
     if isinstance(enriched, Mapping):
         for context_type, records in enriched.items():
             for index, record in enumerate(_records(records), 1):

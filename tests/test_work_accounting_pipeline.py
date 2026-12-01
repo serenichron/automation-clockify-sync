@@ -2105,6 +2105,29 @@ class WorkAccountingPipelineTests(unittest.TestCase):
         self.assertEqual(1, rerun["correction_regression"]["summary"]["pass"])
         self.assertFalse(any(row.get("exception_kind") == "correction_regression" for row in rerun["ambiguous"]))
 
+    def test_client_editorial_preserves_exact_modify_before_verification(self):
+        event = session_event("editorial:event", "2026-07-10T09:00:00+03:00",
+                              span_end="2026-07-10T09:30:00+03:00")
+        analysis = analysis_for([event.evidence_id], recommended=10)
+        run_dir, initial = self.make_run([event], analysis)
+        original = initial["proposals"][0]
+        correction = "SC — Reviewed improvements to timesheet accuracy"
+        corrections = run_dir.parent.parent / "review-corrections.jsonl"
+        self.append_correction(corrections, original, "modify", field_patch={
+            "description": {"op": "replace", "value": correction}})
+        analysis["invoice_decisions"] = {original["activity_id"]: {
+            "initiative": "billing", "result": "rebuilt the timesheet review process",
+            "work_type": "improvement",
+        }}
+        fixture = run_dir.parent.parent / "analysis.json"
+        write_json(fixture, analysis)
+        rerun = pipeline.run_accounting(
+            run_dir, root=ROOT, analysis_fixture=fixture, corrections_path=corrections,
+        )
+        self.assertEqual(1, rerun["correction_regression"]["summary"]["pass"])
+        self.assertEqual([correction], [p["description"] for p in rerun["proposals"]])
+        self.assertEqual(original["duration_seconds"], rerun["proposals"][0]["duration_seconds"])
+
     def test_missing_modified_activity_is_a_visible_correction_exception(self):
         first = session_event(
             "session-1:event:1",

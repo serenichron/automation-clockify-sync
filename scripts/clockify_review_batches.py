@@ -89,6 +89,17 @@ def accomplishment_session_key(proposal: Mapping[str, Any],
     return ("workstream", workstream) if _text(workstream) else None
 
 
+_INVOICE_REVIEW_REASONS = frozenset({"unresolved_routing", "invalid_route_or_activity",
+                                       "untagged_native_entry", "unresolved_invoice_review"})
+INVOICE_REVIEW_NOTICE = "Review the component wording and billing routes before posting this group."
+
+
+def _route_identity(source: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (source["client_project"], str(source.get("clockify_project_suffix") or ""),
+            tuple(sorted(source["tag_names"])), tuple(sorted(source.get("tag_suffixes", []))),
+            source["billable"])
+
+
 def _activity(members: list[dict[str, Any]], *, allow_review_overlaps: bool = False) -> dict[str, Any]:
     members = sorted(members, key=lambda item: (item["start"], item["end"], item["review_id"]))
     sources = [item["proposal"] for item in members]
@@ -109,6 +120,10 @@ def _activity(members: list[dict[str, Any]], *, allow_review_overlaps: bool = Fa
     }).encode()).hexdigest()[:24]
     first = sources[0]
     invoice = first.get("invoice_editorial")
+    review_only = bool(invoice and (
+        len({_route_identity(source) for source in sources}) > 1
+        or any(member.get("invoice_review") for member in members)
+    ))
     seconds = sum(source["duration_seconds"] for source in sources)
     confidence = {str(source.get("confidence") or "") for source in sources}
     return {
@@ -126,8 +141,10 @@ def _activity(members: list[dict[str, Any]], *, allow_review_overlaps: bool = Fa
         "allocation_segments": segments,
         "start": sources[0]["start"], "end": max(members, key=lambda item: item["end"])["proposal"]["end"],
         "duration_seconds": seconds, "duration_minutes": seconds // 60,
-        "client_project": first["client_project"], "tag_names": sorted(first["tag_names"]),
-        "billable": first["billable"],
+        "client_project": "" if review_only else first["client_project"],
+        "tag_names": [] if review_only else sorted(first["tag_names"]),
+        "billable": False if review_only else first["billable"],
+        **({"invoice_review_only": True} if review_only else {}),
         "confidence": next(iter(confidence)) if len(confidence) == 1 else "",
         "description": "; ".join(dict.fromkeys(item["description"] for item in members)),
         "disposition": "pending",
@@ -182,8 +199,9 @@ def deterministic_merge_eligible(activity: Mapping[str, Any], proposals: Sequenc
                                  work_contexts: Mapping[str, str]) -> bool:
     """Only completed, unqualified peers may hide behind a representative."""
     if activity.get("invoice_issue"):
-        from scripts.clockify_client_editorial import combine_invoice_wording
-        return combine_invoice_wording(activity) is not None
+        # An invoice group can always retain its exact components as review
+        # only if coherent client wording could not be composed.
+        return True
     from scripts.caveman_renderer import has_accomplishment_status
     representative = deterministic_merge(activity, proposals, reason="summary_rejected")["representative_review_id"]
     originals = {stable_review_id(source): source for source in proposals}
@@ -213,8 +231,8 @@ def deterministic_merge_descriptions(activities: Sequence[Mapping[str, Any]],
                 or not deterministic_merge_eligible(activity, proposals, work_contexts)):
             raise ValueError("deterministic merge membership or representative differs")
         if activity.get("invoice_issue"):
-            from scripts.clockify_client_editorial import combine_invoice_wording
-            descriptions[merge["review_id"]] = combine_invoice_wording(activity)
+            from scripts.clockify_client_editorial import combine_invoice_wording, invoice_review_preview
+            descriptions[merge["review_id"]] = combine_invoice_wording(activity) or invoice_review_preview(activity)
             continue
         wording = {item["review_id"]: item["description"] for item in activity["prepared_descriptions"]}
         description = wording[merge["representative_review_id"]]
@@ -348,12 +366,15 @@ def package_review_batches(
         if not _text(context):
             reasons.append("missing_work_context")
         invoice = source.get("invoice_editorial") if accomplishment_batches else None
+        if invoice is not None and not isinstance(invoice, Mapping):
+            reasons.append("invalid_invoice_description")
+            invoice = None
         if invoice:
             from scripts import caveman_renderer, clockify_client_editorial
             try:
                 clockify_client_editorial.validate_row(source)
                 caveman_renderer.validate_invoice_description(description, issue=invoice["issue"])
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, KeyError, TypeError):
                 reasons.append("invalid_invoice_description")
             issue = invoice.get("issue")
             session_key = ("issue", issue) if issue else None
@@ -380,7 +401,7 @@ def package_review_batches(
             if type(seconds) is not int or seconds <= 0 or not elapsed.is_integer() or seconds != elapsed:
                 reasons.append("invalid_duration_seconds")
             else:
-                if seconds >= 900 and not all_durations:
+                if seconds >= 900 and not all_durations and not (invoice and invoice.get("issue")):
                     reasons.append("not_micro_entry")
                 if "duration_minutes" in source and (type(source["duration_minutes"]) is not int
                                                      or source["duration_minutes"] != seconds // 60):
@@ -426,22 +447,32 @@ def package_review_batches(
     grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     retained = []
     for item in items:
-        if item["reasons"]:
-            retained.append({"review_id": item["review_id"], "proposal": item["proposal"],
-                             "preparation_reasons": sorted(set(item["reasons"]))})
-            continue
         source = item["proposal"]
-        key = (item["start"].astimezone(zone).date().isoformat(), source["client_project"],
-               str(source.get("clockify_project_suffix") or ""), tuple(sorted(source["tag_names"])),
-               tuple(sorted(source.get("tag_suffixes", []))), source["billable"],
-               item["session_key"] if accomplishment_batches else item["context"])
+        session_key = item.get("session_key")
+        issue = session_key[1] if session_key and session_key[0] == "issue" else None
+        reasons = set(item["reasons"])
+        blank_route = (isinstance(source, Mapping) and source.get("routing_disposition") == "unresolved-routing"
+                       and source.get("client_project") == "" and source.get("clockify_project_suffix") == ""
+                       and source.get("tag_names") == [] and source.get("tag_suffixes") == []
+                       and source.get("billable") is False and _text(source.get("activity_id")))
+        if issue and reasons <= _INVOICE_REVIEW_REASONS and (
+                "invalid_route_or_activity" not in reasons or blank_route):
+            item["invoice_review"] = bool(reasons)
+            key = (item["start"].astimezone(zone).date().isoformat(), 1, issue)
+        elif reasons:
+            retained.append({"review_id": item["review_id"], "proposal": source,
+                             "preparation_reasons": sorted(reasons)})
+            continue
+        else:
+            key = (item["start"].astimezone(zone).date().isoformat(), 0, *_route_identity(source),
+                   item["session_key"] if accomplishment_batches else item["context"])
         grouped.setdefault(key, []).append(item)
     activities = []
     for key in sorted(grouped):
         if accomplishment_batches and len(grouped[key]) < 2:
             item = grouped[key][0]
             retained.append({"review_id": item["review_id"], "proposal": item["proposal"],
-                             "preparation_reasons": ["single_accomplishment_source"]})
+                             "preparation_reasons": sorted(set(item["reasons"]) | {"single_accomplishment_source"})})
             continue
         if natural_batches:
             activities.append(_activity(grouped[key],
@@ -479,6 +510,10 @@ def package_review_batches(
             raise ValueError("deterministic merges cannot claim independent summaries")
         for activity in activities:
             if activity["review_id"] in descriptions:
+                if activity.get("invoice_issue"):
+                    from scripts.clockify_client_editorial import combine_invoice_wording
+                    if combine_invoice_wording(activity) is None:
+                        activity.update(invoice_review_only=True, billable=False, client_project="", tag_names=[])
                 activity["description"] = descriptions[activity["review_id"]]
                 activity["summary_fallback"] = "deterministic_merge"
     retained.sort(key=lambda row: (row["review_id"] or "", _canonical(row["proposal"])))

@@ -3413,6 +3413,7 @@ def _multica_result(
     *,
     config: Mapping[str, Any],
     checkpoint_store: PageCheckpointStore | None = None,
+    include_issue_identities: bool = False,
 ) -> dict[str, Any]:
     comments, errors = (
         _multica_comment_history(rows, config, since, until, checkpoint_store)
@@ -3439,6 +3440,12 @@ def _multica_result(
             complete=not errors,
             status="partial" if errors else "ok",
         )
+        if include_issue_identities:
+            result["issue_identities"] = [
+                {key: issue[key] for key in ("id", "key", "title", "parent_issue_id") if key in issue}
+                for issue in _multica_sanitized_issues(rows, None, None)
+                if issue.get("id") and re.fullmatch(r"SER-[1-9]\d*", str(issue.get("key") or ""))
+            ]
     return result
 
 
@@ -3628,6 +3635,7 @@ def fetch_multica_issues(
     since: dt.datetime | None = None,
     until: dt.datetime | None = None,
     *,
+    include_issue_identities: bool = False,
     checkpoint_store: PageCheckpointStore | None = None,
 ) -> dict[str, Any]:
     cfg = multica_profile_config()
@@ -3700,7 +3708,10 @@ def fetch_multica_issues(
                         if len(page_rows) < MULTICA_PAGE_SIZE:
                             checkpoint_state = checkpoint_store.mark_complete(checkpoint_state)
                             break
-                    return _multica_result(rows, pages, since, until, config=cfg, checkpoint_store=checkpoint_store)
+                    return _multica_result(
+                        rows, pages, since, until, config=cfg, checkpoint_store=checkpoint_store,
+                        include_issue_identities=include_issue_identities,
+                    )
                 except CheckpointError:
                     raise
                 except Exception:
@@ -3737,7 +3748,9 @@ def fetch_multica_issues(
                 offset += len(page)
                 if pages >= 100:
                     raise ValueError("Multica issues pagination exceeded safety limit")
-            return _multica_result(rows, pages, since, until, config=cfg)
+            return _multica_result(
+                rows, pages, since, until, config=cfg, include_issue_identities=include_issue_identities,
+            )
         except Exception:
             continue
     return _multica_failure()
@@ -4607,7 +4620,8 @@ def _collect_slice(
             "fathom": fetch_fathom(fenv, since, until, checkpoint_store=checkpoint_store),
             "calendly": calendly_result,
             "multica_issues": fetch_multica_issues(
-                since, until, checkpoint_store=checkpoint_store
+                since, until, checkpoint_store=checkpoint_store,
+                **({"include_issue_identities": True} if routing.get("client_editorial") else {}),
             ),
             "sessions": [],
         }

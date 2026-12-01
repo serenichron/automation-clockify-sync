@@ -116,6 +116,8 @@ def _project(activities: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, An
         if len(set(descriptions)) <= 1 and _wording_problem(descriptions[0], singleton_context) is None:
             continue
         project = activity.get("client_project")
+        if activity.get("invoice_review_only") is True and invoice:
+            project = "Client work under review"
         if not _text(project):
             raise GroupSummaryError("review summary project context is invalid")
         # Prefix is presentation context, not a native grouping boundary. Keep

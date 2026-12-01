@@ -992,9 +992,13 @@ def portfolio_row(activity: Mapping[str, Any], run_id: str, *,
         raise PublicationError("portfolio activity lacks a stable review ID")
     tags = activity.get("tag_names")
     sources = activity.get("source_activity_ids")
+    review_only = activity.get("invoice_review_only") is True
+    if review_only and (not activity.get("invoice_issue") or activity.get("client_project") != ""
+                        or tags != [] or activity.get("billable") is not False):
+        raise PublicationError("invoice review-only group has a posting route")
     if (
         not isinstance(tags, list)
-        or not tags
+        or not tags and not review_only
         or any(not isinstance(value, str) or not value.strip() for value in tags)
     ):
         raise PublicationError("portfolio activity tags are invalid")
@@ -1029,6 +1033,9 @@ def portfolio_row(activity: Mapping[str, Any], run_id: str, *,
         if activity["review_notice"] != OVERLAP_REVIEW_NOTICE:
             raise PublicationError("portfolio review notice is invalid")
         reason += ("\n" if reason else "") + activity["review_notice"]
+    if review_only:
+        from scripts.clockify_review_batches import INVOICE_REVIEW_NOTICE
+        reason = f"{INVOICE_REVIEW_NOTICE}\n{reason}".strip()
     if "invoice_issue" in activity:
         from scripts import caveman_renderer
         try:
