@@ -295,6 +295,12 @@ _PERSON_NAME_SLOT = (
     r"\s+" + _PERSON_NAME
     + r"(?=\s+(?:with|about|for|to|on|at|via|during|regarding|after|before|and)\b|[,.!?:;]|$)"
 )
+# "For" can introduce a count or purpose as well as a beneficiary.
+_FOR_BENEFICIARY = re.compile(
+    r"\bfor\s+(?!(?:one|two|three|four|five|six|seven|eight|nine|ten|further|production|ai\s+work)\b)"
+    rf"(?P<name>{_PERSON_NAME_WORD}\s+(?!(?:and|or)\b){_PERSON_NAME_WORD})(?![\w’'-])",
+    re.I,
+)
 _PERSON_SLOTS = (
     re.compile(r"\b(?:help(?:ed)?|assist(?:ed)?|met(?: with)?|spoke (?:to|with)|talked (?:to|with)|"
                r"worked (?:with|alongside)|collaborated with|"
@@ -306,6 +312,7 @@ _PERSON_SLOTS = (
     re.compile(r"\b(?:updated|changed|edited|adjusted|corrected|reviewed|confirmed)\s+"
                + _PERSON_NAME + r"(?=['’]s\b)", re.I),
     re.compile(rf"\b(?P<name>{_PERSON_NAME_WORD}\s+{_PERSON_NAME_WORD})(?=['’]s\b)", re.I),
+    _FOR_BENEFICIARY,
 )
 _SAFE_CONTACT_OBJECTS = _INVOICE_COMMON_WORDS | {
     "new", "existing", "returning", "all", "staff", "users", "customers", "clients",

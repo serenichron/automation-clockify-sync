@@ -76,25 +76,42 @@ class ClientDescriptionTests(unittest.TestCase):
             "MB", "customer onboarding", "confirmed the customer's new delivery address", issue=None,
         )
 
-    def test_rejects_named_payment_beneficiary_in_invoice_wording(self):
-        with self.assertRaises(caveman_renderer.CavemanValidationError):
-            caveman_renderer.render_invoice_description(
-                "MB", "Customer onboarding", "verified payment for alex smith", issue=None,
-            )
+    def test_rejects_lowercase_beneficiary_names_in_invoice_wording(self):
+        for result in (
+            "verified payment for alex smith",
+            "verified refund for alex smith",
+            "prepared a welcome pack for ana popescu after checkout",
+        ):
+            with self.subTest(result=result), self.assertRaises(caveman_renderer.CavemanValidationError):
+                caveman_renderer.render_invoice_description("MB", "Customer onboarding", result, issue=None)
 
-    def test_masks_named_payment_beneficiary_before_editorial_inference(self):
+    def test_masks_lowercase_beneficiary_names_before_editorial_inference(self):
         for activity, expected in (
             ({"outcome": "verified payment for alex smith"}, "verified payment for [person removed]"),
             ({"action": "verified", "object": "payment for alex smith", "outcome": "after checkout"},
              "verified payment for [person removed] after checkout"),
+            ({"outcome": "verified refund for alex smith"}, "verified refund for [person removed]"),
+            ({"action": "prepared", "object": "a welcome pack",
+              "outcome": "for ana popescu after checkout"},
+             "prepared a welcome pack for [person removed] after checkout"),
         ):
             with self.subTest(activity=activity):
                 work = editorial.editor_input(activity, "MB", editorial.IssueLink(None))["work"]
                 self.assertEqual(work, expected)
 
-    def test_preserves_anonymous_onboarding_and_payment_wording(self):
-        for result in ("sent the third onboarding email to a new customer",
-                       "verified payment for a new customer", "verified payment for hosting services"):
+    def test_preserves_anonymous_beneficiaries_and_purposes(self):
+        for result in (
+            "sent the third onboarding email to a new customer",
+            "verified payment for a new customer",
+            "verified payment for hosting services",
+            "verified refund for a new customer",
+            "prepared onboarding materials for review",
+            "prepared onboarding materials for further review",
+            "prepared onboarding materials for two site updates",
+            "prepared notes for clarity and easier review",
+            "checked the setup for AI work",
+            "prepared the files for production packaging",
+        ):
             with self.subTest(result=result):
                 self.assertEqual(caveman_renderer.render_invoice_description(
                     "MB", "Customer onboarding", result, issue=None), f"MB — Customer onboarding: {result}")
