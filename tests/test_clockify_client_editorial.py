@@ -76,10 +76,30 @@ class ClientDescriptionTests(unittest.TestCase):
             "MB", "customer onboarding", "confirmed the customer's new delivery address", issue=None,
         )
 
-    def test_safe_onboarding_wording(self):
-        self.assertEqual(caveman_renderer.render_invoice_description(
-            "MB", "Customer onboarding", "sent the third onboarding email to a new customer", issue=None),
-            "MB — Customer onboarding: sent the third onboarding email to a new customer")
+    def test_rejects_named_payment_beneficiary_in_invoice_wording(self):
+        with self.assertRaises(caveman_renderer.CavemanValidationError):
+            caveman_renderer.render_invoice_description(
+                "MB", "Customer onboarding", "verified payment for alex smith", issue=None,
+            )
+
+    def test_masks_named_payment_beneficiary_before_editorial_inference(self):
+        for activity, expected in (
+            ({"outcome": "verified payment for alex smith"}, "verified payment for [person removed]"),
+            ({"action": "verified", "object": "payment for alex smith", "outcome": "after checkout"},
+             "verified payment for [person removed] after checkout"),
+        ):
+            with self.subTest(activity=activity):
+                work = editorial.editor_input(activity, "MB", editorial.IssueLink(None))["work"]
+                self.assertEqual(work, expected)
+
+    def test_preserves_anonymous_onboarding_and_payment_wording(self):
+        for result in ("sent the third onboarding email to a new customer",
+                       "verified payment for a new customer", "verified payment for hosting services"):
+            with self.subTest(result=result):
+                self.assertEqual(caveman_renderer.render_invoice_description(
+                    "MB", "Customer onboarding", result, issue=None), f"MB — Customer onboarding: {result}")
+                work = editorial.editor_input({"outcome": result}, "MB", editorial.IssueLink(None))["work"]
+                self.assertEqual(work, result)
 
 
 class EvidenceLinkTests(unittest.TestCase):

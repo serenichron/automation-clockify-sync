@@ -302,6 +302,7 @@ _PERSON_SLOTS = (
                + _PERSON_NAME_SLOT, re.I),
     re.compile(r"\b(?:customer|recipient|subscriber|client|student|attendee)(?:\s+(?:named|was|is))?"
                + _PERSON_NAME_SLOT, re.I),
+    re.compile(r"\bpayments?\s+for" + _PERSON_NAME_SLOT, re.I),
     re.compile(r"\b(?:updated|changed|edited|adjusted|corrected|reviewed|confirmed)\s+"
                + _PERSON_NAME + r"(?=['’]s\b)", re.I),
     re.compile(rf"\b(?P<name>{_PERSON_NAME_WORD}\s+{_PERSON_NAME_WORD})(?=['’]s\b)", re.I),
