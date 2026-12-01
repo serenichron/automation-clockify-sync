@@ -59,6 +59,23 @@ class ClientDescriptionTests(unittest.TestCase):
                 self.assertIn("[person removed]", work)
                 self.assertIn(remaining, work)
 
+    def test_masks_and_rejects_possessive_names_after_confirmation(self):
+        for result, name in (
+            ("confirmed alex smith's new delivery address", "alex smith"),
+            ("confirmed alex's new delivery address", "alex"),
+            ("logged alex smith’s new delivery address", "alex smith"),
+        ):
+            with self.subTest(result=result):
+                with self.assertRaises(caveman_renderer.CavemanValidationError):
+                    caveman_renderer.render_invoice_description("MB", "customer onboarding", result, issue=None)
+                payload = editorial.editor_input({"outcome": result}, "MB", editorial.IssueLink(None))
+                self.assertNotIn(name, payload["work"])
+                self.assertIn("[person removed]", payload["work"])
+                self.assertIn("new delivery address", payload["work"])
+        caveman_renderer.render_invoice_description(
+            "MB", "customer onboarding", "confirmed the customer's new delivery address", issue=None,
+        )
+
     def test_safe_onboarding_wording(self):
         self.assertEqual(caveman_renderer.render_invoice_description(
             "MB", "Customer onboarding", "sent the third onboarding email to a new customer", issue=None),
@@ -107,6 +124,31 @@ class EvidenceLinkTests(unittest.TestCase):
         ]
         index = editorial.IssueEvidence(events)
         self.assertEqual(index.resolve(["work"], "fixed onboarding alerts").issue, "SER-21")
+
+    def test_typed_issue_mention_requires_consistent_key_and_uuid(self):
+        key = "SER-999999"
+        uuid = "00000000-0000-0000-0000-000000000001"
+        other_uuid = "00000000-0000-0000-0000-000000000002"
+        issues = [self.issue(key, uuid), self.issue("SER-999998", other_uuid)]
+        for issue in issues:
+            issue["source_type"] = "multica_issue_identity"
+        for target, expected in ((uuid, key), (other_uuid, None), ("invalid-uuid", None)):
+            with self.subTest(target=target):
+                item = self.event("work", text=f"Review [{key}](mention://issue/{target}).")
+                link = editorial.IssueEvidence([*issues, item]).resolve(["work"], "fixed onboarding alerts")
+                self.assertEqual(link.issue, expected)
+                if expected is None:
+                    self.assertEqual(link.evidence_ids, ())
+
+    def test_invalid_mention_does_not_obscure_an_independent_work_issue(self):
+        events = [
+            self.issue("SER-21", "00000000-0000-0000-0000-000000000001"),
+            self.issue("SER-42", "00000000-0000-0000-0000-000000000002"),
+            self.event("work", text="Review [SER-21](mention://issue/00000000-0000-0000-0000-000000000002). "
+                                   "Implement issue SER-42."),
+        ]
+        link = editorial.IssueEvidence(events).resolve(["work"])
+        self.assertEqual(link.issue, "SER-42")
 
     def test_child_preferred_using_structured_parent_and_unrelated_issue_ignored(self):
         events = [

@@ -302,8 +302,9 @@ _PERSON_SLOTS = (
                + _PERSON_NAME_SLOT, re.I),
     re.compile(r"\b(?:customer|recipient|subscriber|client|student|attendee)(?:\s+(?:named|was|is))?"
                + _PERSON_NAME_SLOT, re.I),
-    re.compile(r"\b(?:updated|changed|edited|adjusted|corrected|reviewed)\s+"
+    re.compile(r"\b(?:updated|changed|edited|adjusted|corrected|reviewed|confirmed)\s+"
                + _PERSON_NAME + r"(?=['’]s\b)", re.I),
+    re.compile(rf"\b(?P<name>{_PERSON_NAME_WORD}\s+{_PERSON_NAME_WORD})(?=['’]s\b)", re.I),
 )
 _SAFE_CONTACT_OBJECTS = _INVOICE_COMMON_WORDS | {
     "new", "existing", "returning", "all", "staff", "users", "customers", "clients",

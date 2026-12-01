@@ -52,7 +52,7 @@ _INFORMATIONAL_ISSUE = re.compile(
     r"(?:closed|resolved|completed|cancelled|canceled|archived)\b",
     re.I,
 )
-_ISSUE_MENTION = re.compile(r"\[(SER-[1-9]\d*)\]\(mention://issue/([a-f0-9-]+)\)", re.I)
+_ISSUE_MENTION = re.compile(r"\[(SER-[1-9]\d*)\]\(mention://issue/([^)]*)\)", re.I)
 _CODE = re.compile(
     r"\b(?:implement(?:ed|ing|ation)?|prototyp(?:e|ed|ing)|code review|branch diff|"
     r"commit|regression tests?|code changes?|bugfix(?:es)?|refactor(?:ed|ing)?|"
@@ -159,6 +159,9 @@ class IssueEvidence:
                 for match in _ISSUE_MENTION.finditer(line):
                     if self.keys_by_id.get(match[2]) == match[1].upper():
                         direct.add(match[1].upper())
+                # A typed mention's label and target must pass together.
+                # Remove the whole mention before looking for separate text references.
+                line = _ISSUE_MENTION.sub(" ", line)
                 if not _KEY.search(line):
                     continue
                 fallbacks.update(match[1].upper() for match in _ISSUE_FALLBACK.finditer(line))
