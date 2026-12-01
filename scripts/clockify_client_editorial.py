@@ -45,13 +45,20 @@ _NEGATED_ISSUE = re.compile(
     r"\b(?:not|never|no|wrong|exclude(?:d)?|unrelated(?: to)?|instead of|except)\b"
     r"[^.!?;\n]{0,40}\bSER-[1-9]\d*\b", re.I,
 )
+_INFORMATIONAL_ISSUE = re.compile(
+    r"\b(?:fyi|for (?:your information|reference)|as a reminder|see also)\b|"
+    r"^\s*(?:the\s+)?(?:multica\s+)?(?:issue\s+)?SER-[1-9]\d*\s+"
+    r"(?:is|was|has been|had been)\s+(?:already\s+)?"
+    r"(?:closed|resolved|completed|cancelled|canceled|archived)\b",
+    re.I,
+)
 _ISSUE_MENTION = re.compile(r"\[(SER-[1-9]\d*)\]\(mention://issue/([a-f0-9-]+)\)", re.I)
 _CODE = re.compile(
     r"\b(?:implement(?:ed|ing|ation)?|prototyp(?:e|ed|ing)|code review|branch diff|"
     r"commit|regression tests?|code changes?|bugfix(?:es)?|refactor(?:ed|ing)?|"
     r"(?:built|wrote|writing|authored|created|developed|edited|updated|tested|reviewed|added)\s+"
     r"(?:an?\s+|the\s+)?(?:(?!(?:video|podcast|lesson|voiceover|training)\b)[a-z-]+\s+){0,3}"
-    r"(?:scripts?|automations?)"
+    r"(?:scripts?|automations?|functions?(?=\s+to\s+\w+))"
     r"(?!\s+(?:copy|content|for (?:a |the )?(?:video|podcast|lesson))))\b", re.I)
 _WRITING = re.compile(
     r"\b(?:draft(?:ed|ing)?|writ(?:e|ing|ten)|wrote|translated|rewrote|edited|revised|copywriting)"
@@ -64,6 +71,17 @@ _PRIVATE_INPUT = re.compile(
     r"\b(?:customer|student|recipient|subscriber)\s+(?:named\s+)?[A-Z][a-z]+\s+[A-Z][a-z]+\b|"
     r"\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b"
 )
+
+
+def _issue_statements(body: Any) -> Iterable[str]:
+    """Keep assignment evidence separate from status and reference-only notes."""
+    for line in str(body or "").splitlines():
+        if line.lstrip().startswith(("{", "$")) or _UNTRUSTED_COMMAND.search(line) or _NEGATED_ISSUE.search(line):
+            continue
+        work_statements = [statement for statement in re.split(r"(?<=[.!?;])\s+", line)
+                           if not _INFORMATIONAL_ISSUE.search(statement)]
+        if work_statements:
+            yield " ".join(work_statements)
 
 
 def _attrs(event: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -116,7 +134,7 @@ class IssueEvidence:
             keys, _ = self.references[identity]
             if len(keys) != 1 or _attrs(event).get("role") != "user":
                 continue
-            for line in str(_attrs(event).get("content") or "").splitlines():
+            for line in _issue_statements(_attrs(event).get("content")):
                 if _BRANCH_KEY.search(line) and re.search(r"\bcommits?\b", line, re.I):
                     for match in _COMMIT.finditer(line):
                         self.commit_links.setdefault(match.group().casefold(), set()).add(identity)
@@ -137,9 +155,7 @@ class IssueEvidence:
         else:
             return direct, fallbacks
         for body in bodies:
-            for line in str(body or "").splitlines():
-                if _NEGATED_ISSUE.search(line) or _UNTRUSTED_COMMAND.search(line):
-                    continue
+            for line in _issue_statements(body):
                 for match in _ISSUE_MENTION.finditer(line):
                     if self.keys_by_id.get(match[2]) == match[1].upper():
                         direct.add(match[1].upper())
@@ -190,9 +206,7 @@ class IssueEvidence:
             attrs = _attrs(self.events[identity])
             if attrs.get("role") != "assistant" or attrs.get("kind", "message") != "message":
                 continue
-            for line in str(attrs.get("content") or "").splitlines():
-                if line.lstrip().startswith(("{", "$")) or _UNTRUSTED_COMMAND.search(line) or _NEGATED_ISSUE.search(line):
-                    continue
+            for line in _issue_statements(attrs.get("content")):
                 keys = {match.group().upper() for match in _KEY.finditer(line)}
                 if len(keys) != 1:
                     continue
@@ -219,8 +233,7 @@ class IssueEvidence:
         direct, fallback = self.references[identity]
         if not direct and not fallback:
             return False
-        body = str(attrs.get("content") or attrs.get("first_user_message") or "")
-        for line in body.splitlines():
+        for line in _issue_statements(attrs.get("content") or attrs.get("first_user_message")):
             if _BRANCH_KEY.search(line):
                 return True
             if _KEY.search(line) and len(work_words & _context_words(line)) >= 2:

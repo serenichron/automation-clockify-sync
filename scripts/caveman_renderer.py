@@ -289,16 +289,21 @@ INVOICE_PUBLIC_TERMS = (
 )
 
 
+_PERSON_NAME_WORD = r"[^\W\d_][^\W\d_’'-]*"
+_PERSON_NAME = rf"(?P<name>{_PERSON_NAME_WORD}(?:\s+{_PERSON_NAME_WORD}){{0,3}}?)"
 _PERSON_NAME_SLOT = (
-    r"\s+(?P<name>[^\W\d_][^\W\d_’'-]*(?:\s+[^\W\d_][^\W\d_’'-]*){0,3}?)"
-    r"(?=\s+(?:with|about|for|to|on|at|via|during|regarding|after|before|and)\b|[,.!?:;]|$)"
+    r"\s+" + _PERSON_NAME
+    + r"(?=\s+(?:with|about|for|to|on|at|via|during|regarding|after|before|and)\b|[,.!?:;]|$)"
 )
 _PERSON_SLOTS = (
     re.compile(r"\b(?:help(?:ed)?|assist(?:ed)?|met(?: with)?|spoke (?:to|with)|talked (?:to|with)|"
+               r"worked (?:with|alongside)|collaborated with|"
                r"emailed|messaged|phoned|contacted|called|sent\b[^;.!?]{0,65}?\bto)"
                + _PERSON_NAME_SLOT, re.I),
     re.compile(r"\b(?:customer|recipient|subscriber|client|student|attendee)(?:\s+(?:named|was|is))?"
                + _PERSON_NAME_SLOT, re.I),
+    re.compile(r"\b(?:updated|changed|edited|adjusted|corrected|reviewed)\s+"
+               + _PERSON_NAME + r"(?=['’]s\b)", re.I),
 )
 _SAFE_CONTACT_OBJECTS = _INVOICE_COMMON_WORDS | {
     "new", "existing", "returning", "all", "staff", "users", "customers", "clients",

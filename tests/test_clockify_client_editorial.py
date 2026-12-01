@@ -38,6 +38,27 @@ class ClientDescriptionTests(unittest.TestCase):
             self.assertNotIn("alex smith", str(payload))
             self.assertIn("onboarding", str(payload))
 
+    def test_rejects_possessive_and_collaborator_names_in_invoice_wording(self):
+        for result in (
+            "updated alex smith's onboarding preferences",
+            "updated alex smith’s onboarding preferences",
+            "worked alongside alex smith to improve onboarding",
+        ):
+            with self.subTest(result=result), self.assertRaises(caveman_renderer.CavemanValidationError):
+                caveman_renderer.render_invoice_description("MB", "customer onboarding", result, issue=None)
+
+    def test_masks_possessive_and_collaborator_names_before_editorial_inference(self):
+        for activity, remaining in (
+            ({"outcome": "updated alex smith's onboarding preferences"}, "onboarding preferences"),
+            ({"action": "worked alongside", "object": "alex smith", "outcome": "to improve onboarding"},
+             "to improve onboarding"),
+        ):
+            with self.subTest(activity=activity):
+                work = editorial.editor_input(activity, "MB", editorial.IssueLink(None))["work"]
+                self.assertNotIn("alex smith", work)
+                self.assertIn("[person removed]", work)
+                self.assertIn(remaining, work)
+
     def test_safe_onboarding_wording(self):
         self.assertEqual(caveman_renderer.render_invoice_description(
             "MB", "Customer onboarding", "sent the third onboarding email to a new customer", issue=None),
@@ -65,6 +86,27 @@ class EvidenceLinkTests(unittest.TestCase):
             with self.subTest(statement=statement, inventory=bool(inventory)):
                 index = editorial.IssueEvidence([self.event("task", text=statement), *inventory])
                 self.assertIsNone(index.resolve(["task"]).issue)
+
+    def test_informational_issue_status_does_not_link_cited_work(self):
+        issue = self.issue("SER-999999")
+        issue["source_type"] = "multica_issue_identity"
+        issue["attributes"]["title"] = "Payroll calculations"
+        for text in (
+            "Fixed onboarding alerts. FYI issue SER-999999 was closed last week.",
+            "Fixed onboarding alerts. Issue SER-999999 was closed last week.",
+        ):
+            with self.subTest(text=text):
+                index = editorial.IssueEvidence([issue, self.event("work", text=text)])
+                self.assertIsNone(index.resolve(["work"], "fixed onboarding alerts").issue)
+
+    def test_explicit_work_and_fyi_in_one_citation_keep_the_work_issue(self):
+        events = [
+            self.issue("SER-21"), self.issue("SER-999999"),
+            self.event("work", text="Fixed the onboarding alerts for issue SER-21. "
+                                   "FYI issue SER-999999 was closed last week."),
+        ]
+        index = editorial.IssueEvidence(events)
+        self.assertEqual(index.resolve(["work"], "fixed onboarding alerts").issue, "SER-21")
 
     def test_child_preferred_using_structured_parent_and_unrelated_issue_ignored(self):
         events = [
@@ -157,6 +199,15 @@ class InvoiceProposalTests(unittest.TestCase):
                 self.assertIsNone(warning)
                 self.assertEqual((route["project_name"], route["tag_names"]),
                                  (technical["project_name"], technical["tag_names"]))
+
+    def test_writing_a_function_that_sends_email_routes_to_technical_development(self):
+        technical, writing, routing = self.routes()
+        route, warning = editorial.select_work_route(
+            writing, "content_writing", "wrote a function to send an onboarding email", routing,
+        )
+        self.assertEqual((route["project_name"], route["tag_names"]),
+                         (technical["project_name"], technical["tag_names"]))
+        self.assertIsNone(warning)
 
     def test_writing_is_distinguished_from_sending_an_email(self):
         from scripts.clockify_sheet_publish import proposal_row
