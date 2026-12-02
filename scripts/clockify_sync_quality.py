@@ -393,7 +393,10 @@ def _recorded_attendance_contract(proposal: dict[str, Any]) -> bool:
         and not any(character in title for character in "\r\n\t")
         and proposal.get("source_label") == title
         and isinstance(description, str)
-        and re.fullmatch(r"[A-Za-z][A-Za-z0-9 &-]{0,24} — Attended " + re.escape(title), description)
+        and (re.fullmatch(r"[A-Za-z][A-Za-z0-9 &-]{0,24} — Attended " + re.escape(title), description)
+             or (proposal.get("invoice_editorial") and re.fullmatch(
+                 r"[A-Za-z][A-Za-z0-9 &-]{0,24} — Client meeting: attended the meeting(?: \[SER-[1-9]\d*\])?",
+                 description)))
         and isinstance(evidence_ids, list) and evidence_ids
         and all(re.fullmatch(r"ev-[a-f0-9]{64}", str(value)) for value in evidence_ids)
         and proposal.get("source") == [f"evidence:{value}" for value in evidence_ids]
@@ -451,8 +454,14 @@ def review_proposal(
     ):
         issues.append("Unresolved routing contract is invalid")
 
+    if "invoice_editorial" in proposal:
+        from scripts import clockify_client_editorial
+        try:
+            clockify_client_editorial.validate_row(proposal)
+        except caveman_renderer.CavemanValidationError as exc:
+            issues.append(f"Invoice description validation failed: {exc}")
     if proposal.get("allocation_mode") == "non_overlapping_v1":
-        if not recorded_attendance:
+        if not recorded_attendance and "invoice_editorial" not in proposal:
             try:
                 caveman_renderer.validate_description(description)
             except caveman_renderer.CavemanValidationError as exc:

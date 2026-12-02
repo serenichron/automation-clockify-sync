@@ -116,7 +116,14 @@ def _recorded_attendance_descriptions(proposals: Sequence[Mapping[str, Any]], an
                 continue
             description = proposal.get("description")
             prefix = description.split(" — ", 1)[0] if isinstance(description, str) else ""
-            if description != f"{prefix} — Attended {title}" or (not proposal.get("client_project") and prefix != "SC"):
+            expected_description = f"{prefix} — Attended {title}"
+            if proposal.get("invoice_editorial"):
+                from scripts import caveman_renderer
+                expected_description = caveman_renderer.render_invoice_description(
+                    prefix, "client meeting", "attended the meeting",
+                    issue=proposal["invoice_editorial"]["issue"],
+                )
+            if description != expected_description or (not proposal.get("client_project") and prefix != "SC"):
                 continue
             # Native publication validates all warning structures and the exact
             # blank/nonbillable unresolved-route contract without clearing them.
@@ -333,14 +340,18 @@ def _session_grouping_events(handle: Mapping[str, Any] | None, source_dir: Path
             return {}
         projected = {"evidence_id": identity, "source_ref": dict(ref),
                      "source_type": event.get("source_type")}
+        attributes = event.get("attributes")
+        attributes = attributes if isinstance(attributes, Mapping) else {}
+        projected["attributes"] = {key: attributes[key] for key in (
+            "key", "title", "parent_issue_id", "role", "kind", "content", "first_user_message"
+        ) if key in attributes}
         if event.get("source_type") == "repository_events":
-            attributes = event.get("attributes")
-            attributes = attributes if isinstance(attributes, Mapping) else {}
-            root = attributes.get("repository_root")
-            if "repository_root" not in attributes:
+            if "repository_root" in attributes:
+                root = attributes["repository_root"]
+            else:
                 source_id = ref.get("source_id")
                 root = source_id.split(":", 1)[0] if isinstance(source_id, str) else None
-            projected["attributes"] = {"repository_root": root}
+            projected["attributes"]["repository_root"] = root
         events[identity] = projected
     return events
 
@@ -409,6 +420,7 @@ def _derive_authority(proposals: Sequence[Mapping[str, Any]], authority: Mapping
     Daily-project context is an approved presentation policy identity. It does
     not claim that distinct accomplishments are semantically identical.
     """
+    from scripts import caveman_renderer, clockify_client_editorial as editorial
     from scripts import clockify_portfolio_repair as repair, review_corrections, work_accounting_pipeline as pipeline
     if not isinstance(authority, Mapping) or set(authority) != (set(AUTHORITY_FILES) | (
             {"session_ledger"} if accomplishment else set())):
@@ -420,6 +432,9 @@ def _derive_authority(proposals: Sequence[Mapping[str, Any]], authority: Mapping
     session_events = _session_grouping_events(authority["session_ledger"], source_dir) if accomplishment else None
     analysis = json.loads(captures["semantic_analysis"])
     routing = json.loads(captures["routing"])
+    issue_evidence = (editorial.IssueEvidence(session_events.values())
+                      if session_events is not None and any(p.get("invoice_editorial") for p in proposals)
+                      else None)
     if not isinstance(analysis, Mapping) or not isinstance(analysis.get("activities"), list):
         raise ValueError("automatic preparation semantic authority differs")
     routes = pipeline._routes_by_selection(routing)
@@ -525,18 +540,46 @@ def _derive_authority(proposals: Sequence[Mapping[str, Any]], authority: Mapping
                         description = _structured_editorial_description(activity, proposal, accomplishment=accomplishment)
                     except ValueError as error:
                         reasons.append(str(error))
-        if accomplishment and not reasons:
-            reviewed = activities.get(target, [])
-            editorial = (reviewed[0] if len(reviewed) == 1 and reviewed[0].get("rendered_description") == description
-                         else {"rendered_description": description})
+        invoice = proposal.get("invoice_editorial") if accomplishment else None
+        if invoice and corrected is None:
             try:
-                description = _structured_editorial_description(editorial, proposal, accomplishment=True)
+                editorial.validate_row(proposal)
+            except (AttributeError, caveman_renderer.CavemanValidationError):
+                reasons.append("invalid_invoice_description")
+            else:
+                citations = batches._cited_evidence_ids(proposal)
+                linked_activities = activities.get(target, [])
+                work_text = editorial.activity_text(linked_activities[0]) if len(linked_activities) == 1 else ""
+                link = (issue_evidence.resolve(citations, work_text)
+                        if issue_evidence is not None and citations else None)
+                if link is None or (invoice["issue"], invoice["issue_evidence_ids"]) != (
+                        link.issue, list(link.evidence_ids)):
+                    reasons.append("invoice_issue_evidence_drift")
+                else:
+                    description = proposal["description"]
+                    if factual_attendance:
+                        reasons = []
+        if accomplishment and corrected is not None and editorial.policy_enabled(routing):
+            try:
+                if invoice:
+                    editorial.validate_row(proposal)
+                else:
+                    caveman_renderer.validate_invoice_text(description)
+            except caveman_renderer.CavemanValidationError:
+                reasons.append("unsafe_explicit_invoice_correction")
+        if accomplishment and not invoice and not reasons and not (
+                corrected is not None and editorial.policy_enabled(routing)):
+            reviewed = activities.get(target, [])
+            wording_source = (reviewed[0] if len(reviewed) == 1 and reviewed[0].get("rendered_description") == description
+                              else {"rendered_description": description})
+            try:
+                description = _structured_editorial_description(wording_source, proposal, accomplishment=True)
             except ValueError as error:
                 reasons.append(str(error))
-        unsafe = repair.repair_reasons(description)
+        unsafe = [] if invoice else repair.repair_reasons(description)
         if unsafe:
             reasons.append("unsafe_or_missing_reviewed_wording")
-        if factual_attendance and proposal.get("routing_disposition") == "unresolved-routing":
+        if (factual_attendance or invoice) and proposal.get("routing_disposition") == "unresolved-routing":
             pass  # Exact blank route/warnings were validated against native attendance above.
         elif isinstance(description, str) and " — " in description:
             prefix = description.split(" — ", 1)[0]
@@ -571,7 +614,11 @@ def _derive_authority(proposals: Sequence[Mapping[str, Any]], authority: Mapping
             continue
         descriptions[identity] = description
         contexts[identity] = CONSOLIDATION_POLICY
-        if accomplishment:
+        if invoice:
+            standalone.add(identity)
+            if issue := invoice["issue"]:
+                contexts[identity] = f"issue:{issue}"
+        elif accomplishment:
             reviewed = activities.get(target, [])
             workstream = proposal.get("workstream_id")
             if (len(reviewed) != 1 or reviewed[0].get("lifecycle") not in {"completed", "investigated", "advanced"}
@@ -611,6 +658,9 @@ def _publication_members(document: Mapping[str, Any]) -> set[str]:
                                  "ineligible_accomplishment_context"}
         if document["schema_version"] == AUTO_SCHEMA and retained["review_id"] in document["standalone_review_ids"]:
             allowed = allowed | {"protected_review_id", "human_corrected"}
+            if retained["proposal"].get("invoice_editorial"):
+                allowed = allowed | {"missing_multica_issue", "unresolved_invoice_review",
+                                     "unresolved_routing", "invalid_route_or_activity"}
         if retained["review_id"] in document.get("recorded_attendance_authority", {}).get("review_ids", []):
             allowed = allowed | {"unresolved_routing", "invalid_route_or_activity"}
         if (set(retained["preparation_reasons"]) <= allowed

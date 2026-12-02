@@ -687,6 +687,14 @@ def _validate_review_warning(
                 or not re.fullmatch(r"sha256:[a-f0-9]{64}", warning["selection_sha256"])):
             raise PublicationError("pending replacement warning identity differs")
         return dict(warning)
+    elif warning_type in {"invoice_issue_unresolved", "invoice_wording_unresolved", "invoice_route_unresolved"}:
+        from scripts import clockify_client_editorial as invoice
+        expected_reason = {"invoice_issue_unresolved": invoice.ISSUE_NOTICE,
+                           "invoice_wording_unresolved": invoice.WORDING_NOTICE,
+                           "invoice_route_unresolved": invoice.ROUTING_NOTICE}[warning_type]
+        if warning != {"type": warning_type, "reason": expected_reason}:
+            raise PublicationError("invoice review warning is invalid")
+        return dict(warning)
     elif warning_type == "semantic_meeting_fallback":
         if warning != {
             "type": "semantic_meeting_fallback",
@@ -807,6 +815,18 @@ def proposal_row(
         json.dumps(sanitized_warnings, ensure_ascii=False, sort_keys=True)
         if sanitized_warnings else ""
     )
+    if "invoice_editorial" in proposal:
+        from scripts import caveman_renderer, clockify_client_editorial
+        try:
+            clockify_client_editorial.validate_row(proposal)
+        except caveman_renderer.CavemanValidationError as exc:
+            raise PublicationError("invalid invoice proposal description") from exc
+        detail = proposal["invoice_editorial"]["technical_detail"]
+        if detail:
+            warning_text = json.dumps(
+                [*sanitized_warnings, {"type": "invoice_technical_detail", "detail": detail}],
+                ensure_ascii=False, sort_keys=True,
+            )
     return [
         stable_review_id(proposal),
         _timestamp(proposal.get("start")),
@@ -972,9 +992,13 @@ def portfolio_row(activity: Mapping[str, Any], run_id: str, *,
         raise PublicationError("portfolio activity lacks a stable review ID")
     tags = activity.get("tag_names")
     sources = activity.get("source_activity_ids")
+    review_only = activity.get("invoice_review_only") is True
+    if review_only and (not activity.get("invoice_issue") or activity.get("client_project") != ""
+                        or tags != [] or activity.get("billable") is not False):
+        raise PublicationError("invoice review-only group has a posting route")
     if (
         not isinstance(tags, list)
-        or not tags
+        or not tags and not review_only
         or any(not isinstance(value, str) or not value.strip() for value in tags)
     ):
         raise PublicationError("portfolio activity tags are invalid")
@@ -1009,6 +1033,18 @@ def portfolio_row(activity: Mapping[str, Any], run_id: str, *,
         if activity["review_notice"] != OVERLAP_REVIEW_NOTICE:
             raise PublicationError("portfolio review notice is invalid")
         reason += ("\n" if reason else "") + activity["review_notice"]
+    if review_only:
+        from scripts.clockify_review_batches import INVOICE_REVIEW_NOTICE
+        reason = f"{INVOICE_REVIEW_NOTICE}\n{reason}".strip()
+    if "invoice_issue" in activity:
+        from scripts import caveman_renderer
+        try:
+            caveman_renderer.validate_invoice_description(activity["description"], issue=activity["invoice_issue"])
+        except caveman_renderer.CavemanValidationError as exc:
+            raise PublicationError("invalid invoice group description") from exc
+        details = "\n".join(dict.fromkeys(activity.get("invoice_details", [])))
+        if details:
+            reason = f"{reason}\n{details}".strip()
     if len(reason.encode("utf-16-le")) // 2 > 50000:
         compact = _compact_portfolio_warnings(activity, visible_warnings, source_proposals)
         reason = str(activity.get("validation_status") or "")

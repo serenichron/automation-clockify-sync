@@ -29,7 +29,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:
-    from scripts import caveman_renderer
+    from scripts import caveman_renderer, clockify_client_editorial
     from scripts import clockify_sync_collect as collector
     from scripts import evidence_ledger
     from scripts import meeting_reconciliation
@@ -38,6 +38,7 @@ try:
     from scripts import work_allocator
 except ModuleNotFoundError:
     import caveman_renderer  # type: ignore[no-redef]
+    import clockify_client_editorial  # type: ignore[no-redef]
     import clockify_sync_collect as collector  # type: ignore[no-redef]
     import evidence_ledger  # type: ignore[no-redef]
     import meeting_reconciliation  # type: ignore[no-redef]
@@ -943,7 +944,7 @@ def _analysis_events(
     }
     for index, event in enumerate(event_list):
         source_type = str(event.get("source_type") or "")
-        if source_type == "clockify":
+        if source_type in {"clockify", "multica_issue_identity"}:
             continue
         if source_type in {"fathom", "calendly"}:
             eligible, exclusion = _meeting_is_eligible(event, member_identities)
@@ -3009,6 +3010,8 @@ def _proposal(
             "schema_version": activity.get("schema_version"),
         },
     }
+    if activity.get("invoice_editorial"):
+        proposal["invoice_editorial"] = copy.deepcopy(activity["invoice_editorial"])
     if route.get("routing_disposition") == "unresolved-routing":
         proposal["routing_disposition"] = "unresolved-routing"
     return proposal
@@ -3970,6 +3973,28 @@ def run_accounting(
     _write_json(run_dir / "semantic-analysis.json", analysis)
 
     events_by_id = {str(event["evidence_id"]): event for event in all_events}
+    editorial = clockify_client_editorial
+    issue_evidence = None
+    invoice_decisions = {}
+    invoice_overlays = {}
+    sealed_editorial = _read_json(analysis_fixture).get("invoice_decisions") if analysis_fixture else None
+    if editorial.policy_enabled(routing) and (analysis_fixture is None or sealed_editorial is not None):
+        issue_evidence = editorial.IssueEvidence(all_events)
+        candidates = [activity for activity in analysis["activities"]
+                      if activity.get("lifecycle") not in {"planned", "noise"}]
+        if analysis_fixture is None:
+            endpoint = semantic_analyzer.AnalyzerEndpoint.from_env(
+                "CLOCKIFY_ANALYZER_PRIMARY", default_model=semantic_analyzer.DEFAULT_PRIMARY_MODEL)
+            if candidates and endpoint is None:
+                raise WorkAccountingError("client editorial requires the current Flash route")
+            if candidates:
+                invoice_decisions = editorial.editorial_decisions(candidates, issue_evidence, endpoint=endpoint)
+        else:
+            invoice_decisions = sealed_editorial
+            if not isinstance(invoice_decisions, dict) or set(invoice_decisions) != {
+                    activity["activity_id"] for activity in candidates}:
+                raise WorkAccountingError("replay lacks sealed client editorial decisions")
+        analysis["invoice_decisions"] = invoice_decisions
     existing = _existing_blocks(all_events)
     try:
         recordings, recording_exceptions = _recording_events(
@@ -4223,6 +4248,12 @@ def run_accounting(
                     })
                 continue
             description = str(rendered.description)
+        if issue_evidence is not None:
+            invoice_overlays[activity_id] = editorial.prepare_activity(
+                activity, route, internal_description=description, decision=invoice_decisions[activity_id],
+                link=issue_evidence.resolve(evidence_ids, editorial.activity_text(activity)), routing=routing,
+                preserve_route=corrected_route is not None or bool(meeting_events),
+            )
         activity["rendered_description"] = description
         if attempt is not None:
             assert meeting_id is not None
@@ -4458,10 +4489,16 @@ def run_accounting(
             route, warning = _unresolved_route()
             warnings.append(warning)
         start, end = _canonical_meeting_span(meeting, representative)
+        description = f"{route.get('prefix') or 'SC'} — Attended {title}"
+        if issue_evidence is not None:
+            invoice_overlays[attendance["activity_id"]] = editorial.prepare_activity(
+                attendance, route, internal_description=description,
+                decision={"initiative": "client meeting", "result": "attended the meeting"},
+                link=issue_evidence.resolve(entry["source_evidence_ids"]), routing=routing,
+                preserve_route=True,
+            )
         proposal = _proposal(
-            attendance,
-            route, f"{route.get('prefix') or 'SC'} — Attended {title}",
-            start, end, entry["source_evidence_ids"], 1,
+            attendance, route, description, start, end, entry["source_evidence_ids"], 1,
             review_warnings=warnings,
         )
         proposal["provenance"] = {
@@ -4824,6 +4861,47 @@ def run_accounting(
             ambiguous.append({"id": meeting_id, "reason": "eligible Fathom meeting has no semantic activity", "exception_kind": "missing_meeting_activity", "evidence_ids": status["source_evidence_ids"]})
 
     proposals.sort(key=lambda value: (value["start"], value["candidate_key"]))
+    if issue_evidence is not None and billing is not None and billing_policy is not None:
+        proposals, allocation = _enforce_final_billing_caps(
+            proposals, allocation, billing, billing_policy, skipped,
+            recovery_records, activity_context,
+        )
+    # Accounting, fixed credits and billing caps own the exact time windows.
+    # Apply the work-type classification to those proposals so clearing an
+    # uncertain route or changing rates cannot free capacity or add seconds.
+    if issue_evidence is not None:
+        analysis_activities = {activity["activity_id"]: activity for activity in analysis["activities"]}
+        for proposal in proposals:
+            invoice_route, caption, details, warnings = invoice_overlays[proposal["activity_id"]]
+            corrected = _description_from_review_correction(proposal, regression_cases)
+            if corrected is not None:
+                # The human's exact wording is authoritative. Legacy
+                # corrections can stay in their original wording contract.
+                caption = corrected
+                try:
+                    caveman_renderer.validate_invoice_description(caption, issue=details["issue"])
+                except caveman_renderer.CavemanValidationError:
+                    details = None
+                warnings = [warning for warning in warnings if warning["type"] != "invoice_wording_unresolved"]
+            if activity := analysis_activities.get(proposal["activity_id"]):
+                activity.setdefault("technical_description", activity.get("rendered_description"))
+                activity["rendered_description"] = caption
+                if details is not None:
+                    activity["invoice_editorial"] = details
+            proposal.update(
+                client_project=invoice_route["project_name"],
+                clockify_project_suffix=invoice_route["project_suffix"],
+                tag_names=list(invoice_route.get("tag_names", [])),
+                tag_suffixes=list(invoice_route.get("tag_suffixes", [])),
+                billable=invoice_route.get("billable", True),
+                description=caption,
+                rendered_description=caption,
+                review_warnings=[*proposal["review_warnings"], *warnings],
+            )
+            if details is not None:
+                proposal["invoice_editorial"] = copy.deepcopy(details)
+            if invoice_route.get("routing_disposition") == "unresolved-routing":
+                proposal["routing_disposition"] = "unresolved-routing"
     correction_regression = review_corrections.evaluate_regression_cases(
         regression_cases, [*proposals, *correction_observations]
     )
@@ -4901,7 +4979,7 @@ def run_accounting(
                     "evidence_fingerprint": target[1],
                     "regression_case_ids": sorted(failure["regression_case_ids"]),
                 })
-    if billing is not None and billing_policy is not None:
+    if issue_evidence is None and billing is not None and billing_policy is not None:
         proposals, allocation = _enforce_final_billing_caps(
             proposals, allocation, billing, billing_policy, skipped,
             recovery_records, activity_context,
