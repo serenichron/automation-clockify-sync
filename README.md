@@ -1037,6 +1037,34 @@ the original native plan and approval remain unsupported.
 - Do not claim a fix is live until the runtime path and Git SHA are read back on
   every collector host.
 
+## Daily team timesheet check
+
+Replay saved Clockify entries for a date and print the Slack API payload.
+
+```bash
+scripts/timesheet_check/run.sh --dry-run 2026-11-30
+```
+
+Replay reads `entries-YYYY-MM.private.json` from
+`~/.local/state/fleet-policy/timesheet-check/entries/`. It uses 09:00
+Europe/Bucharest on the next day to evaluate open timers. A clean day prints
+`null`. Replay runs offline and leaves the saved files intact.
+
+The scheduled entry point is `scripts/timesheet_check/run.sh`. With no date it
+checks yesterday in Europe/Bucharest, using the repository's read-only
+Clockify connection. The runner saves private Markdown and JSON digests under
+`~/.local/state/fleet-policy/timesheet-check/`.
+
+When the check finds flags, it uses `SLACK_BOT_TOKEN` from
+`~/.config/serenichron/slack.env` (mode `600`) to post to
+`SLACK_TIMESHEET_CHANNEL_ID`, which defaults to `C02B9F8NTM0`. The Slack
+message identifies each entry by team member, local start time and a short
+reference from the private digest. Without a local bot token,
+`SLACK_TIMESHEET_WEBHOOK_URL` supplies the Slack destination. The optional
+`TIMESHEET_ALERT_WEBHOOK_URL` receives the structured digest, which includes
+entry descriptions and client metadata. Both webhooks remain silent on clean
+days.
+
 ## Verification
 
 ```bash
