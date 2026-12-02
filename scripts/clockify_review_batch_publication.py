@@ -1596,7 +1596,9 @@ def plan_children(gateway: publisher.SheetsGateway, *, spreadsheet_id: str,
         variants = [original, clean]
         if len(prior) != len(original):
             raise publisher.PublicationError("prepared review child width differs")
-        equal = lambda row: all(publisher._same_cell(a, b) for a, b in zip(prior, row))
+        def equal(row: Sequence[Any]) -> bool:
+            return all(publisher._same_cell(a, b) for a, b in zip(prior, row))
+
         if any(equal(_retired(row, projection["parents"][child])) for row in variants):
             continue
         if not any(equal(row) for row in variants):
@@ -1646,3 +1648,43 @@ def retire_children(gateway: publisher.SheetsGateway, *, spreadsheet_id: str,
         if actual != plan["after"]:
             raise publisher.PublicationError("prepared review child retirement readback differs")
     return len(plans)
+
+
+def consolidated_tab_rows(report: Mapping[str, Any], routing: Mapping[str, Any]) -> dict[str, list[list[Any]]]:
+    """Project the billing report. Reject an unverified approval row at the write boundary."""
+    from scripts import clockify_report_gate as gate
+
+    tabs = report["tabs"]
+    approved = tabs[gate.APPROVAL]
+    if (report["summary"]["tab1_violations"] or not report["summary"]["live_readback_complete"]
+            or any(not gate.approval_passes(row, routing) for row in approved)):
+        raise publisher.PublicationError("R12: consolidated approval requires a verified gate PASS")
+    columns = {
+        gate.APPROVAL: (
+            ("Client", "client"), ("Proiect/Nivel", "project"), ("Tag", "tag"), ("Limbă", "language"),
+            ("Descriere canonică", "description"), ("Nr. segmente", "segment_count"),
+            ("Durată exactă (secunde)", "seconds"), ("Status Clockify live", "clockify_live_status"),
+            ("Legare issue", "issue_link"), ("Issue sugerat", "suggested_issue"), ("Avertisment limbă", "language_warning"),
+            ("Gate Status", "gate_status"), ("Gate Version", "gate_version"), ("Decizie Vlad", "decision"),
+        ),
+        gate.DETAILS: (
+            ("Segment", "segment_number"), ("Review ID", "review_id"), ("Review ID sursă", "parent_review_id"),
+            ("Start", "start"), ("End", "end"),
+            ("Durată exactă (secunde)", "seconds"), ("Client", "client"), ("Proiect/Nivel", "project"),
+            ("Sursă", "source"), ("Detaliu tehnic", "technical_detail"),
+            ("Cheie consolidare", "consolidation_key"), ("Descriere canonică", "canonical_description"),
+        ),
+        gate.QUARANTINE: (
+            ("Segment", "segment_number"), ("Review ID", "review_id"), ("Client", "client"),
+            ("Proiect/Nivel", "project"), ("Durată exactă (secunde)", "seconds"), ("Reguli", "rule_codes"),
+        ),
+    }
+    projected = {}
+    for title, fields in columns.items():
+        rows = [[heading for heading, _ in fields]]
+        for row in tabs[title]:
+            values = [row.get(field, "") for _, field in fields]
+            rows.append([json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value
+                         for value in values])
+        projected[title] = rows
+    return projected

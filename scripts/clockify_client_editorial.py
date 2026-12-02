@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import date
 import re
 from typing import Any, Iterable, Mapping
 
@@ -611,3 +612,42 @@ def invoice_review_preview(group: Mapping[str, Any]) -> str:
     return renderer.render_invoice_description(
         prefix, "work review", "related outcomes require wording confirmation", issue=issue,
     )
+
+
+def clean_report_title(title: str, prefix: str, issue: str | None) -> str:
+    """Remove redundant client/issue wrappers from a source title."""
+    body = title.strip().removeprefix(f"{prefix} — ")
+    if issue:
+        body = body.removeprefix(f"[{issue}] ").removesuffix(f" [{issue}]")
+    return body
+
+
+def conflicts_with_report_level(work_type: str, project: str, evidence: str) -> bool:
+    """Catch clear technical work routed to a Level 1 billing project."""
+    return project.endswith("Level 1") and (
+        work_type in {"technical_development", "system_development"} or bool(_CODE.search(evidence))
+    )
+
+
+def suggest_report_issue(
+    candidates: list[Mapping[str, Any]], *, prefix: str, day: date, evidence: str,
+) -> str:
+    """Offer one nearby active issue with clear title evidence for human review."""
+    words = _context_words(evidence)
+    eligible = set()
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        issue = candidate.get("issue") or ""
+        if candidate.get("client") != prefix or candidate.get("active") is not True:
+            continue
+        if not renderer.INVOICE_ISSUE_RE.fullmatch(issue):
+            continue
+        try:
+            candidate_day = date.fromisoformat(candidate["activity_date"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        title_words = _context_words(candidate.get("title", ""))
+        if abs((day - candidate_day).days) <= 14 and len(words & title_words) >= 2:
+            eligible.add(issue)
+    return next(iter(eligible)) if len(eligible) == 1 else ""
