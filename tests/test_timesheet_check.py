@@ -121,8 +121,108 @@ class TimesheetPolicyTests(unittest.TestCase):
             <= {flag.rule for flag in flags}
         )
 
+    def test_cross_client_overlap_is_reported_on_the_day_it_occurs(self):
+        rows = [
+            entry(1, 21, 2, me=True),
+            entry(
+                2,
+                22,
+                1,
+                me=True,
+                client="Other Client",
+                start="2026-11-30T22:30:00Z",
+                end="2026-11-30T23:30:00Z",
+            ),
+        ]
+        next_day = DAY + timedelta(days=1)
+        for day, expected_minutes in ((DAY, []), (next_day, [30])):
+            with self.subTest(day=day):
+                report = team_check.check(rows, day, day, now=NOW)
+                self.assertEqual(1, report.entries_checked)
+                flags = [flag for flag in report.flags if flag.rule == "cross_client"]
+                self.assertEqual(
+                    [
+                        f"{minutes} min de ceas facturate la mai mulți clienți în ziua {day}"
+                        for minutes in expected_minutes
+                    ],
+                    [flag.reason for flag in flags],
+                )
+
+    def test_cross_client_overlap_is_split_at_local_midnight(self):
+        rows = [
+            entry(1, 21, 2, me=True),
+            entry(
+                2,
+                21,
+                1,
+                me=True,
+                client="Other Client",
+                start="2026-11-30T21:45:00Z",
+                end="2026-11-30T22:45:00Z",
+            ),
+        ]
+        next_day = DAY + timedelta(days=1)
+        for day, minutes in ((DAY, 15), (next_day, 45)):
+            with self.subTest(day=day):
+                report = team_check.check(rows, day, day, now=NOW)
+                flags = [flag for flag in report.flags if flag.rule == "cross_client"]
+                self.assertEqual(1, len(flags))
+                self.assertIn(f"{minutes} min", flags[0].reason)
+
+    def test_cross_client_overlap_threshold_applies_before_midnight_split(self):
+        rows = [
+            entry(1, 21, 2, me=True),
+            entry(
+                2,
+                21,
+                1,
+                me=True,
+                client="Other Client",
+                start="2026-11-30T21:56:00Z",
+                end="2026-11-30T22:04:00Z",
+            ),
+        ]
+        report = team_check.check(rows, DAY, DAY + timedelta(days=1), now=NOW)
+        flags = [flag for flag in report.flags if flag.rule == "cross_client"]
+        self.assertEqual(2, len(flags))
+        self.assertTrue(all(flag.reason.startswith("4 min") for flag in flags))
+
 
 class DailyTimesheetTests(unittest.TestCase):
+    def test_read_errors_with_no_entries_fail_without_overwriting_report(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            saved = state / f"verificare-{DAY}.json"
+            saved.write_text("original", encoding="utf-8")
+            with (
+                patch.object(daily_check, "state_directory", return_value=state),
+                patch.object(
+                    daily_check, "fetch", return_value=([], ["Member: HTTPError"])
+                ),
+                patch.object(daily_check, "deliver") as deliver,
+                patch("sys.stdout", new_callable=StringIO) as stdout,
+                patch("sys.stderr", new_callable=StringIO) as stderr,
+            ):
+                self.assertEqual(1, daily_check.main([str(DAY)]))
+            deliver.assert_not_called()
+            self.assertEqual("", stdout.getvalue())
+            self.assertIn("erorile de citire (1)", stderr.getvalue())
+            self.assertEqual([saved], list(state.iterdir()))
+            self.assertEqual("original", saved.read_text(encoding="utf-8"))
+
+    def test_empty_successful_read_still_writes_report_without_alert(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            with (
+                patch.object(daily_check, "state_directory", return_value=state),
+                patch.object(daily_check, "fetch", return_value=([], [])),
+                patch.object(daily_check, "deliver") as deliver,
+                patch("sys.stdout", new_callable=StringIO),
+            ):
+                self.assertEqual(0, daily_check.main([str(DAY)]))
+            deliver.assert_not_called()
+            self.assertTrue((state / f"verificare-{DAY}.json").is_file())
+
     def test_fetch_uses_local_day_bounds_and_canonical_get(self):
         requests = []
         first_page = [

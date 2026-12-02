@@ -2,7 +2,7 @@
 
 import argparse
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 from itertools import groupby
 import json
 import os
@@ -17,6 +17,7 @@ from scripts.clockify_sync_collect import clockify_env_candidates, clockify_get
 from scripts.provider_env import load_env_file, merged_provider_environment
 
 from . import team_check
+from .team_check import local_midnight
 
 HISTORY_DAYS = 60
 DEFAULT_CHANNEL = "C02B9F8NTM0"
@@ -30,10 +31,6 @@ class DeliveryError(RuntimeError):
 
 def state_directory():
     return Path.home() / ".local/state/fleet-policy/timesheet-check"
-
-
-def local_midnight(day):
-    return datetime.combine(day, time(), team_check.TZ).astimezone(timezone.utc)
 
 
 def fetch(start, end):
@@ -302,6 +299,13 @@ def main(argv=None):
 
     try:
         rows, errors = fetch(start, day)
+        if errors and not rows:
+            print(
+                f"{day}: verificarea pontajului a eșuat. "
+                f"Nu sunt intrări disponibile după erorile de citire ({len(errors)}).",
+                file=sys.stderr,
+            )
+            return 1
         report = team_check.check(rows, day, day)
         if not errors:
             save_entries(entries_dir, rows, start, day)

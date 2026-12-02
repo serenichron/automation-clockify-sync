@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -95,6 +95,10 @@ def work_description(description):
 
 def entry_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def local_midnight(day):
+    return datetime.combine(day, time(), TZ).astimezone(timezone.utc)
 
 
 def prepare_entries(rows):
@@ -262,6 +266,7 @@ def check(rows, start, end, *, now=None):
 
     for (_, day), group in billed_days.items():
         check_billed_day(day, group, add)
+    check_cross_client(entries, start, end, add)
     check_month(entries, start, end, add)
 
     alarms = Counter(flag.entry["user"] for flag in flags if flag.kind == "alarmant")
@@ -287,7 +292,6 @@ def check_billed_day(day, group, add):
             "Sunt toate corecte?",
         )
 
-    cross = []
     parallel = defaultdict(list)
     for i, first in enumerate(group):
         if first.get("me"):
@@ -320,21 +324,6 @@ def check_billed_day(day, group, add):
                     "se suprapune cu o altă intrare",
                     "Ai lucrat la amândouă în același timp?",
                 )
-            if (
-                first.get("me")
-                and first.get("client") != second.get("client")
-                and overlap >= CROSS_CLIENT_MIN_SEC
-            ):
-                cross.append((second, overlap_end))
-    if cross:
-        minutes = union_seconds((entry["s"], stop) for entry, stop in cross) / 60
-        add(
-            cross[0][0],
-            "cross_client",
-            "alarmant",
-            f"{minutes:.0f} min de ceas facturate la mai mulți clienți în ziua {day}",
-            "Poți împărți intervalele astfel încât fiecare minut să rămână la un singur client?",
-        )
     for group in parallel.values():
         wall_time = union_seconds((entry["s"], entry["e"]) for entry in group)
         billed_time = sum(entry["sec"] for entry in group)
@@ -345,6 +334,52 @@ def check_billed_day(day, group, add):
                 "alarmant",
                 f"multiplicator de {billed_time / wall_time:.2f} pe client în ziua {day} (limita {VLAD_DAY_MULTIPLIER})",
                 "Verifică sesiunile paralele.",
+            )
+
+
+def check_cross_client(entries, start, end, add):
+    # This rule follows the actual minutes billed on each Bucharest date.
+    by_day = defaultdict(list)
+    for entry in entries:
+        if not (
+            entry.get("me")
+            and entry.get("billable")
+            and entry["e"]
+            and entry["user"] != "Operational"
+        ):
+            continue
+        day = max(start, entry["day"])
+        last_day = min(end, entry["e"].astimezone(TZ).date())
+        while day <= last_day:
+            next_day = day + timedelta(days=1)
+            span_start = max(entry["s"], local_midnight(day))
+            span_end = min(entry["e"], local_midnight(next_day))
+            if span_start < span_end:
+                by_day[entry["user"], day].append((span_start, span_end, entry))
+            day = next_day
+
+    for (_, day), group in by_day.items():
+        group.sort(key=lambda span: (span[2]["s"], span[2]["id"]))
+        overlaps = []
+        for i, (_, first_end, first) in enumerate(group):
+            for second_start, second_end, second in group[i + 1 :]:
+                if second_start >= first_end:
+                    break
+                # Apply the tolerance to the full overlap, then count its local-day portion.
+                overlap = min(first["e"], second["e"]) - second["s"]
+                if (
+                    first.get("client") != second.get("client")
+                    and overlap.total_seconds() >= CROSS_CLIENT_MIN_SEC
+                ):
+                    overlaps.append((second_start, min(first_end, second_end), second))
+        if overlaps:
+            minutes = union_seconds((begin, stop) for begin, stop, _ in overlaps) / 60
+            add(
+                overlaps[0][2],
+                "cross_client",
+                "alarmant",
+                f"{minutes:.0f} min de ceas facturate la mai mulți clienți în ziua {day}",
+                "Poți împărți intervalele astfel încât fiecare minut să rămână la un singur client?",
             )
 
 
