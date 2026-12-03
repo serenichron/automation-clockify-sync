@@ -38,14 +38,18 @@ PRIVATE_OR_TECHNICAL = re.compile(
     re.I,
 )
 INTERNAL = re.compile(
-    r"\b(?:budget anchoring|profit margins?|internal (?:billing|budget|pricing|reports?|"
+    r"\b(?:budget anchoring|profit margins?|minimum\s+(?:(?:acceptable|target)\s+)?profit(?:ability)?|"
+    r"profit(?:ul)?\s+minim\w*|internal\s+(?:billing|invoic(?:e[sd]?|ing)|budget|pricing|reports?|"
     r"audit|negotiations?|proposal|estimates?|costs?|margins?|rate card)|drafted internally|"
     r"agency (?:margin|billing|rates?)|margin calculations?|non.billable agency|"
     r"clockify|fathom (?:transcripts?|exports?|archives?|backfill)|"
     r"(?:sav\w*|archiv\w*|proces\w*|export\w*|import\w*)\s+(?:the\s+)?(?:fathom|whatsapp)"
-    r"|(?:archiv\w*|sav\w*|proces\w*|export\w*)\b.{0,50}\b(?:transcript\w*|meeting notes)\b.{0,25}\bfathom"
+    r"|(?:archiv\w*|arhiv\w*|sav\w*|proces\w*|export\w*)\b[^.!?;]{0,50}"
+    r"\b(?:transcript\w*|(?:call|meeting)\s+notes?|noti[țt]\w*)\b[^.!?;]{0,25}\bfathom"
+    r"|import\w*\b[^.!?;]{0,30}\b(?:chats?|messages?|conversations?|conversa[țt]i\w*|mesaj\w*)"
+    r"\b[^.!?;]{0,50}\bwhatsapp"
     r"|whatsapp (?:import|backfill)|session handoff|regenerat\w* pontaj\w*|"
-    r"(?:facturar\w*|rapoarte?|buget\w*|ofert\w*|negocier\w*) intern\w*|"
+    r"(?:factur(?:ar\w*|[aă]|i(?:i|le|lor)?)|rapoarte?|buget\w*|ofert\w*|negocier\w*)\s+intern\w*|"
     r"marj[ăa]|transcri\w*.*fathom|backfill (?:issue|ticket)|(?:issue|ticket)\b.{0,30}\bbackfill)\b",
     re.I,
 )
@@ -55,7 +59,7 @@ EN_MARKERS = frozenset(
     "website course courses content delivery planning support alignment checkout campaign "
     "settings students payment updates pages page access account registration email workflow "
     "coordination reliability reporting performance hosting training materials subscribers "
-    "meetings meeting release practice testing results customer orders".split()
+    "meetings meeting release practice testing results customer orders overdue invoice invoices invoicing".split()
 )
 RO_MARKERS = frozenset(
     "și pentru din prin pe la către celor unei acest accesul actualizat actualizarea "
@@ -64,7 +68,7 @@ RO_MARKERS = frozenset(
     "sesiuni întâlnire întâlniri calendarul pagină pagini paginii materialele clienți "
     "clienților conținut cursanți cursurilor cursului înscriere înscrierilor funcționarea "
     "modificarea stabilirea organizarea planificarea magazinului clarificarea plăților "
-    "notificărilor verificat finalizat ajustarea discuție".split()
+    "notificărilor verificat finalizat ajustarea discuție pregătit pregătită pregătiți formularul formularele".split()
 )
 RO_PUBLIC_WORDS = tuple(RO_MARKERS | {
     "Acces", "Actualizări", "Calendar", "Coordonare", "Cursuri", "Formulare", "Magazin",
@@ -148,8 +152,10 @@ def description_rules(description: str, row: Mapping, language: str) -> list[str
     if not description.startswith(expected):
         return ["R1_FORMAT"]
     body = description[len(expected):]
-    if (not body or "[" in body or "]" in body
-            or (not issue and not body.startswith(f"{row.get('initiative')}: "))):
+    initiative, separator, deliverable = body.partition(": ")
+    if (not separator or not initiative.strip() or not deliverable.strip()
+            or "[" in body or "]" in body
+            or (not issue and initiative != row.get("initiative"))):
         return ["R1_FORMAT"]
     rules = []
     prose = re.sub(r"[.!?]$", "", body)

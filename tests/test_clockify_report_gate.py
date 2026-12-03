@@ -57,6 +57,21 @@ class GateTest(unittest.TestCase):
         )
         self.assertEqual(build(row)["tabs"][gate.APPROVAL][0]["description"], EN.replace(" — ", " — [SER-9991] "))
 
+    def test_r1_linked_description_requires_an_initiative_and_deliverable(self):
+        for body in (
+            "Reviewed course settings and confirmed access",
+            ": Reviewed course settings and confirmed access",
+            "Website: ",
+        ):
+            with self.subTest(body=body):
+                row = segment(
+                    issue="SER-9991", issue_evidence="Synthetic record for SER-9991",
+                    description=f"TSTP — [SER-9991] {body}",
+                )
+                tabs = self.assert_quarantined("R1_FORMAT", row)["tabs"]
+                self.assertEqual(tabs[gate.APPROVAL], [])
+                self.assertEqual(len(tabs[gate.QUARANTINE]), 1)
+
     def test_r2_length_sentences_and_separators(self):
         for wording in (
             "Website: Updated content",
@@ -80,6 +95,26 @@ class GateTest(unittest.TestCase):
                      "Saved Fathom transcript", "Imported WhatsApp into local ledger"):
             with self.subTest(text=text):
                 self.assert_quarantined("R4_INTERNAL_LEAK", segment(technical_detail=text))
+
+    def test_r4_indirect_internal_work_in_either_evidence_field_is_quarantined(self):
+        for text in (
+            "Pregătirea facturii interne a agenției",
+            "Prepared internal invoicing for the agency",
+            "Recalculated our minimum acceptable profit before the client call",
+            "Imported chat history for the agency from WhatsApp",
+            "Archived call notes from Fathom",
+        ):
+            for field in ("technical_detail", "source_context"):
+                with self.subTest(text=text, field=field):
+                    tabs = self.assert_quarantined("R4_INTERNAL_LEAK", segment(**{field: text}))["tabs"]
+                    self.assertEqual(tabs[gate.APPROVAL], [])
+                    self.assertEqual(len(tabs[gate.QUARANTINE]), 1)
+
+    def test_r4_client_facing_invoice_and_meeting_work_still_qualifies(self):
+        text = "Reviewed overdue invoices and archived client meeting notes"
+        tabs = build(segment(technical_detail=text))["tabs"]
+        self.assertEqual(len(tabs[gate.APPROVAL]), 1)
+        self.assertEqual(tabs[gate.QUARANTINE], [])
 
     def test_r5_clean_title_wins_and_unsafe_title_cannot_replace(self):
         title = "Website: Reviewed course pages and confirmed registration settings"
@@ -174,6 +209,20 @@ class GateTest(unittest.TestCase):
         self.assertEqual(gate.language_for("unknown", ROUTING), ("ro", "missing-client-language"))
         self.assertEqual({prefix for prefix, language in ROUTING["client_language"].items() if language == "en"},
                          {"TSTP", "LDS", "RR"})
+
+    def test_r13_rejects_mixed_language_without_opposite_language_connectives(self):
+        rows = (
+            segment(description="TSTP — Website: Updated course settings, am pregatit formularul necesar"),
+            segment(
+                client="MB", project="MAB Food Fairy Level 2", initiative="Plăți",
+                description="MB — Plăți: verificarea plăților și confirmarea taxelor overdue invoices",
+            ),
+        )
+        for row in rows:
+            with self.subTest(client=row["client"]):
+                tabs = self.assert_quarantined("R13_WRONG_LANGUAGE", row)["tabs"]
+                self.assertEqual(tabs[gate.APPROVAL], [])
+                self.assertEqual(len(tabs[gate.QUARANTINE]), 1)
 
     def test_cli_json_csv_and_strict_exit(self):
         for suffix, input_text in (("json", json.dumps([segment()])), ("csv", "\n".join(
