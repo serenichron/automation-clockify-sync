@@ -25,9 +25,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:
+    from scripts import clockify_report_gate as report_gate
     from scripts import clockify_portfolio_replay as portfolio_replay
     from scripts import clockify_monthly_unresolved as monthly_unresolved
 except ImportError:  # pragma: no cover - direct script execution fallback
+    import clockify_report_gate as report_gate  # type: ignore[no-redef]
     import clockify_portfolio_replay as portfolio_replay  # type: ignore[no-redef]
     import clockify_monthly_unresolved as monthly_unresolved  # type: ignore[no-redef]
 
@@ -1095,7 +1097,16 @@ def verify_portfolio_gates(
     quality: Mapping[str, Any],
     replay: Mapping[str, Any],
     run_id: str,
-) -> None:
+    *,
+    report_routing: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if report_routing is not None:
+        segments = portfolio["segments"]
+        snapshot = report_gate.read_live_clockify(segments, report_routing)
+        report = report_gate.build_report(segments, report_routing, snapshot)
+        if not report["summary"]["live_readback_complete"] or report["summary"]["tab1_violations"]:
+            raise PublicationError("R12: live Clockify verification and zero approval violations required")
+        return report
     activities = portfolio.get("activities")
     repair = portfolio.get("repair")
     if not isinstance(activities, list) or not all(
@@ -1394,6 +1405,8 @@ def _plan_publish(
     preserved_ids: frozenset[str] = frozenset(),
     partial_revision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if sheet_title.strip().casefold() in {title.casefold() for title in report_gate.TAB_NAMES}:
+        raise PublicationError("R12: billing report tabs require the consolidated publication path")
     ids = [str(row[0]) for row in rows]
     if len(ids) != len(set(ids)):
         raise PublicationError("proposal input contains duplicate stable review IDs")
@@ -1832,7 +1845,9 @@ def _retained_monthly_preflight(
 ) -> tuple[Sequence[Sequence[Any]], list[str] | None]:
     title = str(plan["sheet_title"])
     existing = plan["existing"]
-    padded = lambda row: list(row) + [""] * (12 - len(row))
+    def padded(row: Sequence[Any]) -> list[Any]:
+        return list(row) + [""] * (12 - len(row))
+
     retained_digests = None
     if plan.get("canonical_source_context") is not None:
         try:
@@ -1865,7 +1880,9 @@ def _apply_monthly_unresolved(
                 **_publication_receipt(spreadsheet_id=spreadsheet_id, sheet_title=title, rows=[])}
     existing, retained_digests = _retained_monthly_preflight(gateway, spreadsheet_id=spreadsheet_id, plan=plan)
     appends = plan["appends"]
-    padded = lambda row: list(row) + [""] * (12 - len(row))
+    def padded(row: Sequence[Any]) -> list[Any]:
+        return list(row) + [""] * (12 - len(row))
+
     sheet_id = plan["sheet_id"]
     if plan.get("created"):
         sheet_id = gateway.open_monthly_tab(spreadsheet_id, plan["template_sheet_id"], title, plan["grid_rows"])
@@ -2210,19 +2227,103 @@ def _routing_allowlist(path: Path, replay: Mapping[str, Any]) -> dict[str, str]:
     return project_allowlist(routing)
 
 
+def _verify_consolidated_values(
+    gateway: GwsSheetsGateway, spreadsheet_id: str, titles: Mapping[str, str],
+    tabs: Mapping[str, list[list[Any]]],
+) -> None:
+    for title, expected in tabs.items():
+        width = len(expected[0])
+        actual = gateway.values(spreadsheet_id, f"{_a1_title(titles[title])}!A:{chr(64 + width)}")
+        if [row + [""] * (width - len(row)) for row in actual] != expected:
+            raise PublicationError("consolidated report readback differs")
+
+
+def _write_consolidated_tabs(
+    gateway: GwsSheetsGateway, spreadsheet_id: str, tabs: Mapping[str, list[list[Any]]],
+) -> bool:
+    """Stage exact values in hidden tabs and expose all three in one atomic rename."""
+    if set(tabs) != set(report_gate.TAB_NAMES):
+        raise PublicationError("R12: consolidated publication requires all three report tabs")
+    header, *approval = tabs[report_gate.APPROVAL]
+    if ("Gate Status" not in header or "Gate Version" not in header
+            or any(len(row) != len(header) or row[header.index("Gate Status")] != "PASS"
+                   or row[header.index("Gate Version")] != report_gate.VERSION for row in approval)):
+        raise PublicationError("R12: approval rows require PASS and the current gate version")
+    titles = {title: title for title in report_gate.TAB_NAMES}
+    metadata = _sheet_map(gateway.spreadsheet(spreadsheet_id))
+    final = set(titles) & metadata.keys()
+    if final:
+        if final != titles.keys():
+            raise PublicationError("consolidated destination has only part of the three-tab report")
+        _verify_consolidated_values(gateway, spreadsheet_id, titles, tabs)
+        return False
+    digest = portfolio_replay._digest(tabs).split(":")[-1][:20]
+    staged = {title: f"Clockify Gate {digest} {index}" for index, title in enumerate(titles, 1)}
+    staged_exists = set(staged.values()) & metadata.keys()
+    if staged_exists and staged_exists != set(staged.values()):
+        raise PublicationError("consolidated staging tabs are incomplete")
+
+    def batch(requests: list[dict]) -> None:
+        gateway._call([
+            "spreadsheets", "batchUpdate", "--params", json.dumps({"spreadsheetId": spreadsheet_id}),
+            "--json", json.dumps({"requests": requests}, ensure_ascii=False),
+        ])
+
+    if not staged_exists:
+        batch([{"addSheet": {"properties": {
+            "title": staged[title], "hidden": True,
+            "gridProperties": {"rowCount": max(2, len(rows)), "columnCount": len(rows[0]), "frozenRowCount": 1},
+        }}} for title, rows in tabs.items()])
+    metadata = _sheet_map(gateway.spreadsheet(spreadsheet_id))
+    ranges = [{"range": f"{_a1_title(staged[title])}!A{index}", "values": [row]}
+              for title, rows in tabs.items() for index, row in enumerate(rows, 1)]
+    gateway.update_values(spreadsheet_id, ranges)
+    _verify_consolidated_values(gateway, spreadsheet_id, staged, tabs)
+    batch([{"updateSheetProperties": {
+        "properties": {"sheetId": metadata[staged[title]], "title": title, "hidden": False},
+        "fields": "title,hidden",
+    }} for title in titles])
+    _verify_consolidated_values(gateway, spreadsheet_id, titles, tabs)
+    return True
+
+
+def run_consolidated_publication(args: argparse.Namespace) -> int:
+    from scripts import clockify_review_batch_publication as prepared_batches
+
+    routing_path = args.routing_snapshot or Path(__file__).resolve().parents[1] / "routing.json"
+    try:
+        routing = _json(routing_path)
+        segments = report_gate.load_input(args.consolidated_report)
+        report = verify_portfolio_gates({"segments": segments}, {}, {}, "", report_routing=routing)
+        tabs = prepared_batches.consolidated_tab_rows(report, routing)
+        wrote = args.enable_write and _write_consolidated_tabs(GwsSheetsGateway(), args.spreadsheet_id, tabs)
+        result = {
+            "status": "published" if args.enable_write else "dry_run",
+            "external_writes": wrote, "clockify_writes": 0, **report["summary"],
+        }
+        if args.result_output is not None:
+            _write_result(args.result_output, result)
+        print(json.dumps(result, sort_keys=True))
+    except (OSError, KeyError, TypeError, ValueError, PublicationError) as exc:
+        print(f"Clockify consolidated publication failed ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spreadsheet-id", required=True)
-    parser.add_argument("--sheet-title", required=True)
+    parser.add_argument("--sheet-title")
     parser.add_argument("--template-title", default="Proposals")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--proposals", type=Path)
     source.add_argument("--portfolio-repair", type=Path)
-    parser.add_argument("--quality-report", type=Path, required=True)
-    parser.add_argument("--replay-integrity", type=Path, required=True)
+    source.add_argument("--consolidated-report", type=Path)
+    parser.add_argument("--quality-report", type=Path)
+    parser.add_argument("--replay-integrity", type=Path)
     parser.add_argument("--routing-snapshot", type=Path)
     parser.add_argument("--review-tombstones", type=Path)
-    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--run-id")
     parser.add_argument("--result-output", type=Path)
     parser.add_argument("--enable-write", action="store_true")
     parser.add_argument("--monthly-unresolved", action="store_true")
@@ -2235,6 +2336,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-existing-publication", type=Path)
     parser.add_argument("--review-batch-publication", type=Path)
     args = parser.parse_args(argv)
+    if args.consolidated_report is not None:
+        if any((args.sheet_title, args.quality_report, args.replay_integrity, args.run_id,
+                args.monthly_unresolved, args.retain_provenance_debt, args.review_tombstones,
+                args.monthly_unresolved_alias_proof, args.monthly_unresolved_historical_sources,
+                args.meeting_publication_bindings, args.pending_review_selection, args.publication_presentation,
+                args.verify_existing_publication, args.review_batch_publication)):
+            parser.error("--consolidated-report cannot be combined with legacy publication options")
+        return run_consolidated_publication(args)
+    if not all((args.sheet_title, args.quality_report, args.replay_integrity, args.run_id)):
+        parser.error("legacy publication requires --sheet-title, --quality-report, --replay-integrity, and --run-id")
     if args.retain_provenance_debt and not (args.monthly_unresolved and args.proposals is not None):
         parser.error("retained provenance debt requires --monthly-unresolved and --proposals")
     if args.review_batch_publication is not None and (args.proposals is None or any((
